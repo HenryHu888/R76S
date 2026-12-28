@@ -1,0 +1,122 @@
+--- a/drivers/iommu/rockchip-iommu.c
++++ b/drivers/iommu/rockchip-iommu.c
+@@ -1412,7 +1412,16 @@
+ 	    dev->iommu->iommu_dev->ops != &rk_iommu_ops)
+ 		return false;
+ 	iommu = rk_iommu_from_dev(dev);
+-	return iommu && iommu->npu_pd[0] && smp_load_acquire(&iommu->npu_quiescent);
++	if (!iommu || !iommu->npu_pd[0] || !smp_load_acquire(&iommu->npu_quiescent))
++		return false;
++
++	/*
++	 * Runtime PM drops device-link suppliers asynchronously. Keep the
++	 * NPU's own domain references until both virtual MMU consumers
++	 * have completed suspend, avoiding two final puts in parallel.
++	 */
++	return READ_ONCE(iommu->npu_pd[0]->power.runtime_status) == RPM_SUSPENDED &&
++	       READ_ONCE(iommu->npu_pd[1]->power.runtime_status) == RPM_SUSPENDED;
+ }
+ EXPORT_SYMBOL_GPL(rockchip_iommu_npu_quiescent);
+ 
+--- a/drivers/rknpu/rknpu_drv.c
++++ b/drivers/rknpu/rknpu_drv.c
+@@ -444,13 +444,9 @@
+ 	return ret;
+ }
+ 
+-int rknpu_power_put_delay(struct rknpu_device *rknpu_dev)
++static int rknpu_queue_power_put(struct rknpu_device *rknpu_dev,
++				 unsigned long delay)
+ {
+-	unsigned long delay = READ_ONCE(rknpu_dev->power_put_delay);
+-
+-	if (delay == 0)
+-		return rknpu_power_put(rknpu_dev);
+-
+ 	mutex_lock(&rknpu_dev->power_lock);
+ 	if (atomic_read(&rknpu_dev->power_refcount) == 1)
+ 		queue_delayed_work(
+@@ -463,6 +459,16 @@
+ 	return 0;
+ }
+ 
++int rknpu_power_put_delay(struct rknpu_device *rknpu_dev)
++{
++	unsigned long delay = READ_ONCE(rknpu_dev->power_put_delay);
++
++	if (delay == 0)
++		return rknpu_power_put(rknpu_dev);
++
++	return rknpu_queue_power_put(rknpu_dev, delay);
++}
++
+ static int rknpu_action(struct rknpu_device *rknpu_dev,
+ 			struct rknpu_action *args)
+ {
+@@ -1238,7 +1244,16 @@
+ 	rknpu_devfreq_lock(rknpu_dev);
+ #endif
+ 
+-	ret = pm_runtime_put_sync(dev);
++	/*
++	 * A failed force_resume can leave the device suspended. In 6.12
++	 * rpm_idle rejects that final put with -EAGAIN. Select the core
++	 * suspend path, which rechecks the state under its PM lock.
++	 */
++	if (!teardown && rknpu_dev->config == &rk3576_rknpu_config &&
++	    READ_ONCE(dev->power.runtime_status) == RPM_SUSPENDED)
++		ret = pm_runtime_put_sync_suspend(dev);
++	else
++		ret = pm_runtime_put_sync(dev);
+ 	if (ret < 0) {
+ 		pm_runtime_get_noresume(dev);
+ #ifndef FPGA_PLATFORM
+@@ -1946,26 +1961,38 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (rknpu_jobs_pending(rknpu_dev)) {
+-		rknpu_power_put(rknpu_dev);
+-		return -EBUSY;
+-	}
+-	ret = pm_runtime_force_suspend(dev);
++	if (rknpu_jobs_pending(rknpu_dev))
++		ret = -EBUSY;
++	else
++		ret = pm_runtime_force_suspend(dev);
+ 	if (ret) {
+-		rknpu_power_put(rknpu_dev);
+-		return ret;
++		if (rknpu_dev->config == &rk3576_rknpu_config)
++			rknpu_queue_power_put(rknpu_dev, 0);
++		else
++			rknpu_power_put(rknpu_dev);
+ 	}
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int rknpu_resume(struct device *dev)
+ {
+ 	struct rknpu_device *rknpu_dev = dev_get_drvdata(dev);
++	int ret;
+ 
+-	rknpu_power_put_delay(rknpu_dev);
++	if (rknpu_dev->config != &rk3576_rknpu_config) {
++		rknpu_power_put_delay(rknpu_dev);
++		return pm_runtime_force_resume(dev);
++	}
+ 
+-	return pm_runtime_force_resume(dev);
++	/*
++	 * Supplier suspend needs pm_wq, which is frozen during system
++	 * sleep. Balance the suspend reference on our freezable queue
++	 * after restoring runtime PM, even with a zero user delay.
++	 */
++	ret = pm_runtime_force_resume(dev);
++	rknpu_queue_power_put(rknpu_dev, READ_ONCE(rknpu_dev->power_put_delay));
++	return ret;
+ }
+ #endif
+ 

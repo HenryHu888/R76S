@@ -1,0 +1,24 @@
+[Unit]
+Description=Temporary R76S owner setup on the LAN bridge
+ConditionPathExists=/etc/r76s/unenrolled
+After=r76s-enroll.service network.target r76s-ports.service
+Wants=r76s-enroll.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/r76s/first-web
+RuntimeDirectory=r76s-enroll
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+PrivateTmp=true
+LimitCORE=0
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target

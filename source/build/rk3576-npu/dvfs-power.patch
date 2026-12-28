@@ -1,0 +1,311 @@
+--- a/src/include/rknpu_drv.h
++++ b/src/include/rknpu_drv.h
+@@ -189,6 +189,8 @@
+ 	struct list_head pending;
+ 	ktime_t deadline;
+ 	bool stopping;
++	bool dvfs_ready; /* protected by devfreq->lock */
++	bool parked; /* protected by the driver's devfreq_lock */
+ };
+ 
+ struct rknpu_request {
+--- a/src/rknpu_drv.c
++++ b/src/rknpu_drv.c
+@@ -31,6 +31,7 @@
+ #include <linux/clk-provider.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
++#include <linux/devfreq.h>
+ #include <linux/regmap.h>
+ #include <linux/of_address.h>
+ 
+@@ -356,6 +357,7 @@
+ 
+ static int rknpu_power_on(struct rknpu_device *rknpu_dev);
+ static int rknpu_power_off(struct rknpu_device *rknpu_dev);
++static int r76s_park_npu(struct rknpu_device *npu, bool park);
+ 
+ /* Caller holds power_lock and has just tried to drop the last reference.
+  * A zero user delay must not turn a failed put into unbounded recursion.
+@@ -399,6 +401,16 @@
+ 		/* A pending power-off retry may hold an unusable mapping. */
+ 		atomic_dec(&rknpu_dev->power_refcount);
+ 		ret = -EIO;
++	} else if (rknpu_dev->config == &rk3576_rknpu_config &&
++		   rknpu_engine(rknpu_dev)->parked) {
++		/* A user may still own a reference after a failed system
++		 * wake. Retry a failed clock restore before admitting DMA.
++		 */
++		mutex_lock(&rknpu_dev->devfreq_lock);
++		ret = r76s_park_npu(rknpu_dev, false);
++		mutex_unlock(&rknpu_dev->devfreq_lock);
++		if (ret)
++			atomic_dec(&rknpu_dev->power_refcount);
+ #endif
+ 	}
+ 	mutex_unlock(&rknpu_dev->power_lock);
+@@ -1056,6 +1068,49 @@
+ 		dev_warn(npu->dev, "cannot rearm suspended %s: %d\n", dev_name(pd), ret);
+ }
+ 
++/*
++ * No power_lock or private devfreq_lock is held here. The devfreq core
++ * takes df->lock around target(). Closing the gate also drains any voter
++ * before the workqueue goes away or system sleep freezes the suppliers.
++ */
++static void r76s_vote_gate(struct rknpu_device *npu, bool enable)
++{
++	if (npu->config != &rk3576_rknpu_config || !npu->devfreq)
++		return;
++	mutex_lock(&npu->devfreq->lock);
++	rknpu_engine(npu)->dvfs_ready = enable;
++	mutex_unlock(&npu->devfreq->lock);
++}
++
++/* Select the non-PVTPLL source before dropping either domain. Bring the
++ * previously verified OPP back only with clocks, voltage and both domains
++ * live. The OPP vote and its regulator constraint survive idle.
++ */
++static int r76s_park_npu(struct rknpu_device *npu, bool park)
++{
++	struct rknpu_engine *engine = rknpu_engine(npu);
++	struct clk *clk = npu->clks[0].clk;
++	unsigned long rate;
++	int ret;
++
++	if (npu->config != &rk3576_rknpu_config || !npu->devfreq ||
++	    engine->parked == park || npu->current_freq <= POWER_DOWN_FREQ ||
++	    of_property_match_string(npu->dev->of_node, "clock-names", "pclk") < 0)
++		return 0;
++	lockdep_assert_held(&npu->devfreq_lock);
++	if (!park && npu->vdd) {
++		ret = regulator_get_voltage(npu->vdd);
++		if (ret < 0 || ret < npu->current_volt)
++			return ret < 0 ? ret : -ERANGE;
++	}
++	rate = park ? POWER_DOWN_FREQ : npu->current_freq;
++	ret = clk_set_rate(clk, rate);
++	if (ret || clk_get_rate(clk) != rate)
++		return ret ? ret : -EIO;
++	engine->parked = park;
++	return 0;
++}
++
+ static int rknpu_power_on(struct rknpu_device *rknpu_dev)
+ {
+ 	struct device *dev = rknpu_dev->dev;
+@@ -1185,6 +1240,12 @@
+ 			ret = -EIO;
+ 			goto err;
+ 		}
++		ret = r76s_park_npu(rknpu_dev, false);
++		if (ret) {
++			dev_err(dev, "cannot restore NPU clock: %d\n", ret);
++			pm_runtime_put_sync(dev);
++			goto err;
++		}
+ 	}
+ #endif
+ 
+@@ -1287,6 +1348,15 @@
+ 				return ret;
+ 			}
+ 		}
++		ret = r76s_park_npu(rknpu_dev, true);
++		if (ret) {
++			dev_err_ratelimited(dev, "cannot park NPU clock: %d\n", ret);
++			if (!teardown) {
++				pm_runtime_get_sync(dev);
++				rknpu_devfreq_unlock(rknpu_dev);
++				return ret;
++			}
++		}
+ #else
+ 		if (rknpu_dev->iommu_en)
+ 			msleep(20);
+@@ -1838,6 +1908,7 @@
+ #endif
+ 	rknpu_debugger_init(rknpu_dev);
+ 	rknpu_init_timer(rknpu_dev);
++	r76s_vote_gate(rknpu_dev, true);
+ 
+ 	/* The driver core releases its supplier reference after probe returns.
+ 	 * A synchronous put here would always time out waiting for the MMU.
+@@ -1892,6 +1963,7 @@
+ 	struct rknpu_device *rknpu_dev = platform_get_drvdata(pdev);
+ 	int i = 0;
+ 
++	r76s_vote_gate(rknpu_dev, false);
+ 	if (rknpu_job_shutdown(rknpu_dev))
+ 		dev_crit(&pdev->dev, "cannot confirm DMA stop, retaining job buffers\n");
+ #ifdef CONFIG_ROCKCHIP_RKNPU_DRM_GEM
+@@ -1953,6 +2025,32 @@
+ 
+ #ifndef FPGA_PLATFORM
+ #ifdef CONFIG_PM_SLEEP
++/* genpd can switch off a virtual domain in suspend_noirq even while a
++ * normal runtime power reference is held. Park while SCMI can still sleep.
++ * Keep the same lock order as runtime power transitions. The PM caller
++ * has already closed the devfreq gate and holds a temporary reference.
++ */
++static int r76s_sleep_clock(struct rknpu_device *npu, bool park)
++{
++	int ret;
++
++	if (npu->config != &rk3576_rknpu_config || !npu->devfreq)
++		return 0;
++	mutex_lock(&npu->power_lock);
++	if (!park && !rockchip_iommu_is_enabled(npu->dev)) {
++		ret = -EIO;
++	} else {
++		mutex_lock(&npu->devfreq_lock);
++		ret = r76s_park_npu(npu, park);
++		mutex_unlock(&npu->devfreq_lock);
++	}
++	mutex_unlock(&npu->power_lock);
++	if (ret)
++		dev_err(npu->dev, "cannot %s NPU system-sleep clock: %d\n",
++			park ? "park" : "restore", ret);
++	return ret;
++}
++
+ static int rknpu_suspend(struct device *dev)
+ {
+ 	struct rknpu_device *rknpu_dev = dev_get_drvdata(dev);
+@@ -1962,11 +2060,19 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (rknpu_jobs_pending(rknpu_dev))
++	r76s_vote_gate(rknpu_dev, false);
++	if (rknpu_jobs_pending(rknpu_dev)) {
+ 		ret = -EBUSY;
+-	else
+-		ret = pm_runtime_force_suspend(dev);
++	} else {
++		ret = r76s_sleep_clock(rknpu_dev, true);
++		if (!ret) {
++			ret = pm_runtime_force_suspend(dev);
++			if (ret)
++				r76s_sleep_clock(rknpu_dev, false);
++		}
++	}
+ 	if (ret) {
++		r76s_vote_gate(rknpu_dev, true);
+ 		if (rknpu_dev->config == &rk3576_rknpu_config)
+ 			rknpu_queue_power_put(rknpu_dev, 0);
+ 		else
+@@ -1992,6 +2098,13 @@
+ 	 * after restoring runtime PM, even with a zero user delay.
+ 	 */
+ 	ret = pm_runtime_force_resume(dev);
++	if (!ret) {
++		ret = r76s_sleep_clock(rknpu_dev, false);
++		/* Even on a restore error a fresh vote may now retry through
++		 * rknpu_power_get(). Never vote while runtime PM is disabled.
++		 */
++		r76s_vote_gate(rknpu_dev, true);
++	}
+ 	rknpu_queue_power_put(rknpu_dev, READ_ONCE(rknpu_dev->power_put_delay));
+ 	return ret;
+ }
+--- a/src/rknpu_devfreq.c
++++ b/src/rknpu_devfreq.c
+@@ -107,13 +107,41 @@
+ 	}
+ }
+ 
++/*
++ * The 200 MHz RK3576 parking source is not an active OPP. Mark statistics
++ * as uninitialized until the first valid OPP. Recheck under df->lock on
++ * each target: a slow probe can allow a no-op governor pass to copy the
++ * parking rate back to previous_freq. Current-rate reads and PRE/POST
++ * notifications still use get_cur_freq() and the actual hardware rate.
++ */
++static void r76s_first_opp(struct devfreq *df)
++{
++	if (df && df->previous_freq == 200000000 &&
++	    df->scaling_min_freq > df->previous_freq)
++		df->previous_freq = 0;
++}
++
+ static int npu_devfreq_target(struct device *dev, unsigned long *freq,
+ 			      u32 flags)
+ {
+ 	struct rknpu_device *rknpu_dev = dev_get_drvdata(dev);
+ 	struct dev_pm_opp *opp;
+ 	unsigned long opp_volt;
+-	int ret;
++	bool rk3576 = of_device_is_compatible(dev->of_node, "rockchip,rk3576-rknpu");
++	int ret, put;
++
++	if (rk3576)
++		r76s_first_opp(rknpu_dev->devfreq);
++
++	/*
++	 * The governor may start before the probe reference and the delayed
++	 * work queue exist. Never borrow or return a probe reference. The
++	 * core serializes target with the ready gate using devfreq->lock.
++	 */
++	if (rk3576 && !rknpu_engine(rknpu_dev)->dvfs_ready) {
++		*freq = READ_ONCE(rknpu_dev->current_freq);
++		return 0;
++	}
+ 
+ 	opp = devfreq_recommended_opp(dev, freq, flags);
+ 	if (IS_ERR(opp))
+@@ -124,6 +152,18 @@
+ 	if (*freq == rknpu_dev->current_freq)
+ 		return 0;
+ 
++	/*
++	 * Active PVTPLL rates require both NPU domains and the NPUTOP PCLK.
++	 * Acquire the ordinary power reference before the private DVFS lock:
++	 * a cold get must itself take that lock while resuming the device.
++	 */
++	if (rk3576) {
++		if (of_property_match_string(dev->of_node, "clock-names", "pclk") < 0)
++			return -ENODEV;
++		ret = rknpu_power_get(rknpu_dev);
++		if (ret)
++			return ret;
++	}
+ 	mutex_lock(&rknpu_dev->devfreq_lock);
+ 	ret = r76s_npu_apply_opp(dev, rknpu_dev->clks[0].clk, freq, &opp_volt);
+ 	if (!ret) {
+@@ -137,7 +177,11 @@
+ 			      rknpu_dev->current_volt);
+ 	}
+ 	mutex_unlock(&rknpu_dev->devfreq_lock);
+-
++	if (rk3576) {
++		put = rknpu_power_put_delay(rknpu_dev);
++		if (!ret)
++			ret = put;
++	}
+ 	return ret;
+ }
+ 
+@@ -280,18 +324,22 @@
+ 		goto err_remove_governor;
+ 	}
+ 
++	mutex_lock(&rknpu_dev->devfreq->lock);
+ 	rknpu_dev->current_freq = clk_get_rate(rknpu_dev->clks[0].clk);
+ 	rknpu_dev->ondemand_freq = rknpu_dev->current_freq;
+ 	if (rknpu_dev->vdd)
+ 		rknpu_dev->current_volt = regulator_get_voltage(rknpu_dev->vdd);
+ 
+ 	rknpu_dev->devfreq->previous_freq = rknpu_dev->current_freq;
++	if (of_device_is_compatible(dev->of_node, "rockchip,rk3576-rknpu"))
++		r76s_first_opp(rknpu_dev->devfreq);
+ 	if (rknpu_dev->devfreq->suspend_freq)
+ 		rknpu_dev->devfreq->resume_freq = rknpu_dev->current_freq;
+ 	rknpu_dev->devfreq->last_status.current_frequency =
+ 		rknpu_dev->current_freq;
+ 	rknpu_dev->devfreq->last_status.total_time = 1;
+ 	rknpu_dev->devfreq->last_status.busy_time = 1;
++	mutex_unlock(&rknpu_dev->devfreq->lock);
+ 	cooling = of_devfreq_cooling_register(dev->of_node, rknpu_dev->devfreq);
+ 	if (IS_ERR(cooling)) {
+ 		dev_warn(dev, "cannot register RKNN cooling: %ld\n", PTR_ERR(cooling));

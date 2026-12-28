@@ -1,0 +1,403 @@
+#!/usr/bin/python3 -IB
+"""R76S multi-window I/O observations, or a bounded offline replay of two inventory files."""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import runpy
+import select
+import signal
+import stat
+import statistics
+import struct
+import time
+
+SBIN = Path("/usr/local/sbin")
+SYS = Path("/sys")
+MODES = {
+    "inventory": "registration and saved or live capabilities, no transfer test",
+    "av": "active timing and sampled vblanks, optional existing PCM progress and CEC address stability",
+    "usb": "existing SuperSpeed endpoint submissions and host interrupt activity only",
+    "gpio": "unchanged GPIO4_A3..A7 line ownership and configuration, no level measurement",
+    "spi3": "existing CS0 traffic counters and absence of reported controller errors only",
+    "adc": "selected 12-bit conversion samples and IRQ activity, optional known code bounds",
+}
+
+
+class Missing(Exception):
+    """An absent test prerequisite is not evidence of a broken peripheral."""
+
+
+class ObservationError(ValueError):
+    """A controlled diagnostic suitable for the report."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise ObservationError(reason)
+
+
+def available(condition, reason):
+    if not condition:
+        raise Missing(reason)
+
+
+def history(folder, name):
+    """Never evaluate saved text, open arbitrary log filenames or include raw lines in output."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with contextlib.ExitStack() as stack:
+        directory = os.open(folder, flags | os.O_DIRECTORY)
+        stack.callback(os.close, directory)
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 2**20, "unsafe or oversized inventory")
+        fd = os.open(name, flags, dir_fd=directory)
+        stack.callback(os.close, fd)
+        require(os.path.samestat(info, os.fstat(fd)), "inventory changed")
+        data = os.read(fd, info.st_size + 1)
+        require(len(data) == info.st_size and os.fstat(fd).st_mtime_ns == info.st_mtime_ns, "inventory changed")
+        return data.decode("utf-8", "replace")
+
+
+def replay(folder):
+    inventory = history(folder, "04-inventory.txt")
+    lines = history(folder, "10-io.txt")
+    parts = re.findall(r"^== board\n(.*?)^== usb\n(.*?)^== mmc$", inventory, re.M | re.S)
+    require(len(parts) == 1, "Recorded inventory sections missing or ambiguous")
+    board, usb = parts[0]
+    status = re.findall(r"^card\d+-HDMI-A-\d+ (connected|disconnected|unknown) ", board, re.M)
+    hubs = sorted(map(int, re.findall(r"^/sys/bus/usb/devices/usb\d+/speed (\d+)$", usb, re.M)))
+    roots = sorted(map(int, re.findall(r"^/: +Bus \d+\.Port \d+: Dev \d+, Class=root_hub, "
+                                       r"Driver=xhci-hcd/\d+p, (\d+)M$", usb, re.M)))
+    require(len(status) == 1 and hubs == roots and roots, "inconsistent HDMI or USB record")
+    adc = re.findall(r"^2ae00000\.adc\n((?:in_voltage\d+_raw \d+\n)+)", lines, re.M)
+    require(len(adc) == 1, "SARADC record missing")
+    values = [(int(c), int(v)) for c, v in re.findall(r"^in_voltage(\d+)_raw (\d+)$", adc[0], re.M)]
+    require(sorted(c for c, _ in values) == list(range(8)) and all(0 <= v <= 4095 for _, v in values),
+            "invalid recorded SARADC channel list or value")
+    return dict(hdmi=status[0], hdmi_pcm_registered=bool(re.search(r"^ALSA HDMI .*hw:\d+,\d+$", board, re.M)),
+                cec_registered=bool(re.search(r"^/dev/cec\d+ dw[^ ]*rockchip ", board, re.M)),
+                cec_matched="CEC 与显示器地址匹配 True" in board, usb_root_mbps=hubs,
+                usb_child_lines=len(re.findall(r"^\s*\|__ Port ", usb, re.M)),
+                adc_single_codes=[v for _, v in sorted(values)],
+                gpio_nodes=len(set(re.findall(r"/dev/gpiochip(\d+)$", lines, re.M))),
+                spi_character_node=bool(re.search(r"/dev/spidev3\.0$", lines, re.M)))
+
+
+def lpcm(data, hdmi):
+    """Use the existing EDID header, block bounds and checksum validation before selecting stereo SADs."""
+    caps = hdmi["edid_info"](data)
+    rates = {44100: set(), 48000: set()}
+    basic = False
+    for start in range(128, len(data), 128):
+        page = data[start:start + 128]
+        if page[0] != 2 or page[1] < 3:
+            continue
+        if page[3] & 64:
+            basic = True
+            for bits in rates.values():
+                bits.add(16)
+        pos = 4
+        while pos < page[2]:
+            tag, length = divmod(page[pos], 32)
+            pos += 1
+            if tag == 1:
+                for i in range(pos, pos + length, 3):
+                    desc, freq, depth = page[i:i + 3]
+                    if (desc >> 3) & 15 != 1 or (desc & 7) < 1:
+                        continue
+                    for index, bits in enumerate(rates.values(), 1):
+                        if freq & (1 << index):
+                            bits.update(bit for j, bit in enumerate((16, 20, 24)) if depth & (1 << j))
+            pos += length
+    return caps, dict(basic=basic, stereo={rate: sorted(bits) for rate, bits in rates.items()})
+
+
+def cec_identity(io, hdmi, entry):
+    devices = io["cec_devices"]()
+    available(len(devices) == 1, "missing_or_ambiguous_cec")
+    fd = os.open(devices[0], io["RD"])
+    try:
+        info = hdmi["cec_info"](fd)
+        available(hdmi["matches_cec"](entry, [info]), "cec_address_mismatch")
+        try:
+            return info, io["local_addresses"](fd)
+        except ValueError:
+            raise Missing("no_assigned_cec_logical_address") from None
+    finally:
+        os.close(fd)
+
+
+def av_sample(io, hdmi, options):
+    entry = io["hdmi_state"](hdmi)
+    available(entry.get("status") == "connected", "no_hdmi_sink")
+    outputs = io["hdmi_audio"](hdmi)
+    available(hdmi["meets"](entry, outputs, options.require_4k60, bool(options.rate)),
+              "missing_or_invalid_hdmi_mode_edid_or_link")
+    mode = entry["active"]
+    available(not mode["interlaced"], "progressive_mode_required")
+    if options.require_4k60:
+        available(entry.get("listed_4k60"), "no_listed_4k60_mode")
+    data = (SYS / "class/drm" / entry["connector"] / "edid").read_bytes()
+    parsed, caps = lpcm(data, hdmi)
+    require(parsed == entry["edid"], "edid_changed_during_read")
+    cec = cec_identity(io, hdmi, entry) if options.check_cec else None
+    seq = io["read_sequence"](hdmi, entry)
+    stamp = time.monotonic()
+    pcm = None
+    if options.rate:
+        available(caps["stereo"][options.rate], "no_advertised_stereo_lpcm_rate")
+        try:
+            pcm = io["pcm"](outputs, options.rate)
+        except ValueError:
+            raise Missing("no_matching_active_pcm_session") from None
+    return dict(identity=(entry, data, cec), sequence=seq, time=stamp, audio_time=time.monotonic(), pcm=pcm,
+                public=dict(mode=mode, link=entry["link"], cec_checked=bool(cec), lpcm=caps,
+                            pcm_container=pcm[0]["format"] if pcm else None))
+
+
+def av_delta(io, first, last):
+    require(first["identity"] == last["identity"], "HDMI mode, EDID or CEC address changed")
+    measure = io["scan_progress"](first["sequence"], last["sequence"], first["public"]["mode"]["hz"],
+                                  last["time"] - first["time"])
+    if first["pcm"]:
+        measure["pcm"] = io["pcm_progress"](first["pcm"], last["pcm"], last["audio_time"] - first["audio_time"])
+    return measure
+
+
+def usb_sample(io, storage, options):
+    topology, _ = storage["usb_inventory"]()
+    available(topology["dwc3"], "no_dwc3")
+    superspeed = {item["bus"] for item in topology["xhci_roots"] if item["mbps"] >= 5000}
+    selected = [item for item in topology["endpoints"]
+                if item["mbps"] >= 5000 and item["port"].split("-")[0] in superspeed and
+                (not options.port or item["port"] == options.port)]
+    available(selected, "no_matching_superspeed_endpoint")
+    available(len(selected) == 1, "multiple_endpoints_specify_port")
+    endpoint = selected[0]
+    path = SYS / "bus/usb/devices" / endpoint["port"]
+    get = storage["numeric"]
+    num = get(path / "devnum")
+    inode = path.stat().st_ino
+    urbs = get(path / "urbnum")
+    text = Path("/proc/interrupts").read_text()
+    names = re.findall(r"\bGIC(?:v[23]|-0)\s+293\s+Level\s+(xhci-hcd:usb\d+)\s*$", text, re.M)
+    require(len(names) == 1 and names[0].split("usb")[-1] in {h["bus"] for h in topology["xhci_roots"]},
+            "ambiguous USB controller interrupts")
+    irq = io["irq"](text, names[0], 293)
+    require(get(path / "devnum") == num and path.stat().st_ino == inode and get(path / "speed") == endpoint["mbps"],
+            "USB endpoint changed during sampling")
+    return dict(identity=(endpoint, num, inode), urbs=urbs, irq=irq,
+                public=dict(port=endpoint["port"], mbps=endpoint["mbps"],
+                            transports=[m["transport"] for m in endpoint["storage"]]))
+
+
+def usb_delta(first, last):
+    require(first["identity"] == last["identity"], "USB endpoint changed or re-enumerated")
+    diff = {key: last[key] - first[key] for key in ("urbs", "irq")}
+    require(min(diff.values()) >= 0, "USB counter reset or wrap")
+    return dict(**diff, active=min(diff.values()) > 0)
+
+
+def spi_delta(first, last):
+    # Files under statistics/ are sampled separately. Bound each interval using reads on both sides.
+    a, b = first
+    c, d = last
+    require(all(0 <= a[k] <= b[k] <= c[k] <= d[k] for k in a), "SPI counters reset or wrapped")
+    require(all(a[k] == d[k] for k in ("errors", "timedout")), "SPI errors or timeouts")
+    lo = {k: c[k] - b[k] for k in a if k not in ("errors", "timedout")}
+    hi = {k: d[k] - a[k] for k in lo}
+    require(max(lo["bytes_rx"], lo["bytes_tx"]) <= hi["bytes"], "inconsistent SPI byte counts")
+    return dict(minimum=lo, maximum=hi, active=min(lo.values()) > 0)
+
+
+def watch_gpio(fd, io):
+    # GPIO_V2_GET_LINEINFO_WATCH_IOCTL adds a metadata watch to this FD, never a GPIO line request.
+    for offset in range(3, 8):
+        buf = bytearray(256)
+        struct.pack_into("=I", buf, 64, offset)
+        fcntl.ioctl(fd, 0xc100b406, buf, True)
+        require(struct.unpack_from("=I", buf, 64)[0] == offset, "invalid GPIO offset")
+    poller = select.poll()
+    poller.register(fd, select.POLLIN)
+
+    def read_lines():
+        result = [io["line_status"](fd, i) for i in range(3, 8)]
+        require(not poller.poll(0), "GPIO line metadata event or device error")
+        return result
+
+    return read_lines
+
+
+def windows(capture, compare, count, report):
+    previous = capture()
+    if isinstance(previous, dict) and "public" in previous:
+        report["endpoint"] = previous["public"]
+    for _ in range(count):
+        time.sleep(2)
+        try:
+            current = capture()
+        except Missing:
+            raise ObservationError("active endpoint lost or changed during observation") from None
+        report["windows"].append(compare(previous, current))
+        previous = current
+    available(all(row.get("active", True) for row in report["windows"]), "idle_or_incomplete_traffic_window")
+
+
+def fpc(io, opts, report):
+    profile = report["profile"]
+    state = io["header"](profile)
+    report.update(active_mode=state["mode"], coherent=state["coherent"])
+    available(state["mode"] == opts.mode, "requested_header_mode_not_selected")
+    require(state["coherent"], "FPC mode and driver conflict")
+
+    def check_header():
+        require(io["header"](profile) == state, "FPC selection or binding changed")
+
+    if opts.mode == "gpio":
+        fd = os.open(Path("/dev") / state["gpio4"], io["RD"])
+        try:
+            lines = watch_gpio(fd, io)
+            report["lines"] = lines()
+            for _ in range(opts.windows):
+                time.sleep(2)
+                check_header()
+                require(lines() == report["lines"], "GPIO line ownership changed")
+                report["windows"].append(dict(metadata_unchanged=True))
+        finally:
+            os.close(fd)
+    else:
+        def capture():
+            check_header()
+            return io["bus_snapshot"]("spi3"), io["bus_snapshot"]("spi3")
+        windows(capture, spi_delta, opts.windows, report)
+
+
+def stats(codes):
+    return dict(samples=len(codes), minimum=min(codes), maximum=max(codes), span=max(codes)-min(codes),
+                mean=round(statistics.mean(codes), 3), deviation=round(statistics.pstdev(codes), 3),
+                rail_codes=sum(x in (0, 4095) for x in codes))
+
+
+def adc(io, opts, report):
+    path, channels = io["adc_state"]()
+    available(opts.channel in channels, "unavailable_adc_channel")
+    report.update(channel=opts.channel, reference=opts.reference, max_span=opts.max_span)
+    codes = []
+    for i in range(opts.windows):
+        if i:
+            time.sleep(1.2)
+        require(io["adc_state"]() == (path, channels), "SARADC changed across windows")
+        sample = {}
+        try:
+            io["adc_test"](opts, sample)
+        finally:
+            batch = sample.get("codes", [])
+            if batch:
+                codes.extend(batch)
+                report["windows"].append(dict(**stats(batch), irq=sample.get("irq_delta")))
+                report["summary"] = stats(codes)
+        if opts.max_span is not None:
+            require(report["summary"]["span"] <= opts.max_span, "ADC spread exceeds supplied limit")
+    available(opts.reference is not None, "no_independent_adc_reference")
+
+
+def live(options, report):
+    require(os.geteuid() == 0 and os.uname().machine == "aarch64", "R76S root required")
+    ids = set(Path("/proc/device-tree/compatible").read_bytes().split(b"\0"))
+    require(b"rockchip,rk3576" in ids and ids & {b"friendlyarm,nanopi-r76s", b"friendlyelec,nanopi-r76s"},
+            "unexpected board")
+    profiles = re.findall(r"\br76s\.profile=(stock|turbo|open|bsp)\b", Path("/proc/cmdline").read_text())
+    require(len(profiles) == 1, "unknown profile")
+    report.update(profile=profiles[0], kernel=os.uname().release,
+                  utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    io = runpy.run_path(str(SBIN / "r76s-io-verify"))
+    storage = runpy.run_path(str(SBIN / "r76s-storage-verify"))
+    if options.mode == "inventory":
+        saved = dict(profile=profiles[0])
+        io["inspect"](saved)
+        report["inventory"] = saved
+        report["usb"] = storage["usb_inventory"]()[0]
+        raise Missing("registration_only")
+    if options.mode == "av":
+        hdmi = runpy.run_path(str(SBIN / "r76s-hdmi"))
+        return windows(lambda: av_sample(io, hdmi, options), lambda a, b: av_delta(io, a, b), options.windows, report)
+    if options.mode == "usb":
+        return windows(lambda: usb_sample(io, storage, options), usb_delta, options.windows, report)
+    if options.mode == "adc":
+        return adc(io, options, report)
+    return fpc(io, options, report)
+
+
+def parse(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", nargs="?", choices=MODES, default="inventory")
+    parser.add_argument("--replay", type=Path, help="inventory only, directory with 04-inventory and 10-io")
+    parser.add_argument("--windows", type=int, help="2 to 60 observation windows, default 5")
+    parser.add_argument("--require-4k60", action="store_true", help="av must already be in a listed 4K60 mode")
+    parser.add_argument("--rate", type=int, choices=(44100, 48000), help="av with existing stereo PCM")
+    parser.add_argument("--check-cec", action="store_true", help="av with existing physical and logical addresses")
+    parser.add_argument("--port", help="USB port, e.g. 2-1.1, required with multiple SuperSpeed endpoints")
+    parser.add_argument("--channel", type=int, choices=range(8), help="one authorized SARADC channel")
+    parser.add_argument("--reference", type=int, nargs=2, metavar=("LOW", "HIGH"), help="known ADC code interval")
+    parser.add_argument("--max-span", type=int, help="supplied ADC peak-to-peak limit in codes")
+    opts = parser.parse_args(argv)
+    if (opts.replay and opts.mode != "inventory") or (opts.windows is not None and opts.mode == "inventory"):
+        parser.error("--replay is only for inventory, --windows is only for a live test")
+    opts.windows = opts.windows if opts.windows is not None else 5
+    if not 2 <= opts.windows <= 60:
+        parser.error("--windows must be 2..60")
+    if opts.mode != "av" and (opts.require_4k60 or opts.rate or opts.check_cec):
+        parser.error("display and audio flags require av")
+    if opts.port is not None and (opts.mode != "usb" or not re.fullmatch(r"\d+-\d+(?:\.\d+)*", opts.port)):
+        parser.error("USB port required in bus-port format")
+    if (opts.mode == "adc") != (opts.channel is not None):
+        parser.error("--channel is mandatory and exclusive to adc")
+    if opts.reference and (opts.mode != "adc" or not 0 <= opts.reference[0] <= opts.reference[1] <= 4095):
+        parser.error("--reference requires an adc interval in 0..4095")
+    if opts.max_span is not None and (opts.mode != "adc" or not 0 <= opts.max_span <= 4095):
+        parser.error("--max-span requires an adc interval width in 0..4095")
+    return opts
+
+
+def stop(_signum, _frame):
+    raise InterruptedError()
+
+
+def main():
+    opts = parse()
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
+        signal.signal(sig, stop)
+    report = dict(schema=1, mode=opts.mode, source="recorded-files" if opts.replay else "live",
+                  status="failed", windows=[], scope=MODES[opts.mode])
+    if opts.mode != "inventory":
+        report["requested_windows"] = opts.windows
+    start = time.monotonic()
+    try:
+        signal.alarm(3 * opts.windows + 10)
+        if opts.replay:
+            report["inventory"] = replay(opts.replay)
+            raise Missing("historical_inventory_only")
+        live(opts, report)
+        report["status"] = "evidence-matched"
+    except Missing as exc:
+        report.update(status="partial", reason=str(exc))
+    except ObservationError as exc:
+        report["reason"] = str(exc)
+    except ValueError:
+        report["reason"] = "invalid input or device state"
+    except (OSError, RuntimeError, TypeError, KeyError, AttributeError, struct.error, KeyboardInterrupt) as exc:
+        report["reason"] = type(exc).__name__
+    finally:
+        signal.alarm(0)
+    report["elapsed_s"] = round(time.monotonic()-start, 3)
+    print(json.dumps(report, allow_nan=False, sort_keys=True))
+    return {"evidence-matched": 0, "failed": 1, "partial": 2}[report["status"]]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

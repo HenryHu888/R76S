@@ -1,0 +1,16 @@
+--- a/r8125_n.c
++++ b/r8125_n.c
+@@ -15169,8 +15169,12 @@
+                 if (!(tp->num_rx_rings >= 2 && tp->irq_nvecs >= tp->num_rx_rings))
+                         tp->num_rx_rings = 1;
+ 
+-                if (tp->num_rx_rings >= 2)
++                if (tp->num_rx_rings >= 2) {
++                        /* Both Q_NUM_CTRL and RSS_CTRL encode log2(n).
++                         * Keep the software ring count and RETA in range. */
++                        tp->num_rx_rings = rounddown_pow_of_two(tp->num_rx_rings);
+                         tp->EnableRss = 1;
++                }
+         }
+ #endif
+ #endif

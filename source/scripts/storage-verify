@@ -1,0 +1,639 @@
+#!/usr/bin/python3
+"""R76S storage checks. Read-only unless --temp-dir explicitly requests a new anonymous regular file."""
+import argparse
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import json
+import mmap
+import os
+from pathlib import Path
+import re
+import resource
+import runpy
+import signal
+import stat
+import struct
+import sys
+import time
+from zlib import crc32
+
+MIB = 1 << 20
+START = 64 * 512
+END = 32768 * 512
+READ = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+MMC = {"emmc": ("2a330000.mmc", "sdhci-dwcmshc", "MMC", 285),
+       "tf": ("2a310000.mmc", "dwmmc_rockchip", "SD", 283)}
+SYS = Path("/sys")
+
+
+def check(test, why):
+    if not test:
+        raise ValueError(why)
+
+
+def text(path):
+    return path.read_text().strip()
+
+
+def driver(path):
+    return (path / "driver").resolve(strict=True).name
+
+
+def device_id(dev):
+    return str(os.major(dev)) + ":" + str(os.minor(dev))
+
+
+def numeric(path):
+    value = text(path)
+    check(value.isascii() and value.isdigit(), "Invalid sysfs counter")
+    return int(value)
+
+
+def ios(data):
+    def one(name, pattern):
+        values = re.findall(r"^" + name + r":[ \t]*" + pattern + r"[ \t]*$", data, re.M)
+        return values[0] if len(values) == 1 else None
+    return dict(clock_hz=int(one("clock", r"([0-9]+) Hz") or 0),
+                actual_hz=int(one("actual clock", r"([0-9]+) Hz") or 0),
+                width_bits=int(one("bus width", r"[0-3] \(([148]) bits\)") or 0),
+                timing=one("timing spec", r"\d+ \(([a-zA-Z0-9 -]+)\)"),
+                signal_v=one("signal voltage", r"\d+ \(([0-9.]+) V\)"))
+
+
+def high_speed(kind, settings):
+    width, timing = {"emmc": (8, "mmc HS400 enhanced strobe"), "tf": (4, "sd uhs SDR104")}[kind]
+    return (settings["width_bits"] == width and settings["timing"] == timing and
+            settings["signal_v"] == "1.80" and 180000000 <= settings["clock_hz"] <= 208000000 and
+            180000000 <= settings["actual_hz"] <= 208000000)
+
+
+def health(card):
+    def codes(name, n):
+        p = card / name
+        if not p.exists():
+            return None
+        items = text(p).split()
+        check(len(items) == n and all(re.fullmatch(r"0x[0-9A-Fa-f]{2}", i) for i in items),
+              "Invalid eMMC health data")
+        return [int(i, 16) for i in items]
+    pre = codes("pre_eol_info", 1)
+    life = codes("life_time", 2)
+    return dict(pre_eol=pre[0] if pre else None, lifetime=life,
+                cmdq_en=numeric(card / "cmdq_en") if (card / "cmdq_en").exists() else None,
+                write_health_ok=bool(pre == [1] and life and 0 < max(life) < 10))
+
+
+def mmc_disk(kind, root=SYS):
+    address, name, typ, _ = MMC[kind]
+    controller = (root / "bus/platform/devices" / address).resolve(strict=True)
+    check(driver(controller) == name, "Unexpected MMC host driver")
+    disks = []
+    for node in (root / "block").glob("mmcblk*"):
+        if not re.fullmatch("mmcblk[0-9]+", node.name):
+            continue
+        disk = node.resolve(strict=True)
+        if controller not in disk.parents:
+            continue
+        card = (disk / "device").resolve(strict=True)
+        check(card in disk.parents and text(card / "type") == typ, "MMC media type mismatch")
+        host = card.parent.name
+        check(re.fullmatch(r"mmc[0-9]+", host) and re.fullmatch(host + r":[0-9a-fA-F]{4}", card.name),
+              "Unexpected MMC host topology")
+        check(driver(card) == "mmcblk", "Missing mmcblk binding")
+        disks.append((disk, card, host))
+    check(len(disks) <= 1, "Ambiguous storage controller")
+    return disks[0] if disks else None
+
+
+def usb_inventory(root=SYS):
+    devices = root / "bus/usb/devices"
+    hosts, endpoints, media = [], [], {}
+    controllers = [p.resolve(strict=True) for p in (root / "bus/platform/devices").glob("23000000.*")
+                   if (p / "driver").exists() and driver(p) == "dwc3"]
+    check(len(controllers) <= 1, "Ambiguous DWC3 binding")
+    for link in sorted(devices.glob("usb[0-9]*")):
+        hub = link.resolve(strict=True)
+        if not controllers or controllers[0] not in hub.parents:
+            continue
+        check(driver(hub.parent) == "xhci-hcd", "DWC3 has no xHCI host binding")
+        bus = hub.name[3:]
+        check(bus.isdigit(), "Invalid USB bus")
+        speed = numeric(hub / "speed")
+        hosts.append(dict(bus=bus, mbps=speed))
+        for child in sorted(devices.glob(bus + "-*")):
+            if not re.fullmatch(bus + r"-[0-9]+(?:\.[0-9]+)*", child.name):
+                continue
+            dev = child.resolve(strict=True)
+            if hub not in dev.parents or numeric(dev / "authorized") != 1:
+                continue
+            # Exclude hubs and report their children at the actually negotiated speed.
+            if text(dev / "bDeviceClass").lower() == "09":
+                continue
+            value = text(dev / "speed")
+            check(re.fullmatch(r"[0-9]+(?:\.5)?", value), "Invalid USB speed")
+            entry = dict(port=child.name, mbps=float(value), storage=[])
+            endpoints.append(entry)
+            for iface in dev.glob(child.name + ":*"):
+                if (not (iface / "driver").exists() or driver(iface) not in ("uas", "usb-storage") or
+                        text(iface / "bInterfaceClass") != "08"):
+                    continue
+                for disk_link in (root / "block").glob("sd*"):
+                    if not re.fullmatch("sd[a-z]+", disk_link.name):
+                        continue
+                    disk = disk_link.resolve(strict=True)
+                    if iface not in disk.parents or driver(disk / "device") != "sd":
+                        continue
+                    check(disk not in media and numeric(disk / "device/type") == 0, "Ambiguous USB storage")
+                    item = dict(disk=disk.name, transport=driver(iface), removable=numeric(disk / "removable"),
+                                superspeed=entry["mbps"] >= 5000 and speed >= 5000)
+                    entry["storage"].append(item)
+                    media[disk] = item
+    return dict(dwc3=bool(controllers), xhci_roots=hosts, endpoints=endpoints), media
+
+
+def gpt(head, tail, sectors):
+    # R76S fixed 512-byte GPT layout. Never relocate or rewrite either copy.
+    check(len(head) == START and head[510:512] == b"\x55\xaa" and head[450] == 0xee,
+          "Missing protective MBR")
+
+    def parse(header, entries, lba, table):
+        fields = struct.unpack_from("<8sIIII4Q16sQIII", header)
+        sig, rev, size, crc, reserved, here, peer, first, last, guid, array, count, width, array_crc = fields
+        check((sig, rev, size, reserved) == (b"EFI PART", 65536, 92, 0) and
+              crc32(header[:16] + bytes(4) + header[20:92]) == crc, "GPT header CRC or version")
+        check((here, first, array, count, width) == (lba, 34, table, 128, 128) and
+              len(entries) == 16384 and crc32(entries) == array_crc, "GPT entry layout or CRC")
+        return peer, last, guid
+
+    entries = head[1024:1024+16384]
+    peer, last, guid = parse(head[512:1024], entries, 1, 2)
+    check(32768 < peer < sectors and last == peer - 33 and any(guid), "Invalid GPT limits")
+    ranges = [struct.unpack_from("<QQ", entries, i+32) for i in range(0, len(entries), 128)
+              if any(entries[i:i+16])]
+    check(len(ranges) == 2 and 32768 == ranges[0][0] <= ranges[0][1] < ranges[1][0] <= ranges[1][1] <= last,
+          "Unexpected R76S partition boundaries")
+    at_end = peer == sectors - 1
+    if at_end:
+        check(len(tail) == 33*512 and entries == tail[:-512], "Backup GPT entries differ")
+        check(parse(tail[-512:], tail[:-512], peer, peer-32) == (1, last, guid), "Backup GPT differs")
+    return dict(primary_crc_ok=True, declared_backup_lba=peer, disk_last_lba=sectors-1,
+                backup_at_end=at_end, matching_backup=True if at_end else None)
+
+
+def direct_read(fd, buf, offset, count):
+    view = memoryview(buf)[:count]
+    try:
+        t0 = time.monotonic_ns()
+        n = os.preadv(fd, [view], offset)
+        ns = time.monotonic_ns() - t0
+        check(n == count and ns > 0, "Short direct read")
+        return ns
+    finally:
+        view.release()
+
+
+def rate(size, ns):
+    check(ns > 0, "Missing I/O timer")
+    return round(size * 1e9 / MIB / ns, 3)
+
+
+def loader(fd, sectors, passes, expected, tick):
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    check(flags & os.O_ACCMODE == os.O_RDONLY and flags & os.O_DIRECT, "Read-only direct I/O required")
+    check(2 <= passes <= 8 and 32768 < sectors and os.lseek(fd, 0, os.SEEK_END) == sectors * 512,
+          "Device capacity changed")
+    with mmap.mmap(-1, MIB, flags=mmap.MAP_PRIVATE) as buf:
+        direct_read(fd, buf, 0, START)
+        head = buf[:START]
+        tail = b""
+        if struct.unpack_from("<Q", head, 512 + 32)[0] == sectors - 1:
+            direct_read(fd, buf, (sectors-33)*512, 33*512)
+            tail = buf[:33*512]
+        table = gpt(head, tail, sectors)
+        reference, runs = None, []
+        for _ in range(passes):
+            digest = hashlib.sha256()
+            elapsed = 0
+            for offset in range(START, END, MIB):
+                tick()
+                count = min(MIB, END - offset)
+                elapsed += direct_read(fd, buf, offset, count)
+                if offset == START:
+                    check(buf[:4] == b"RKNS", "Unexpected idbloader marker")
+                if offset <= 8*MIB < offset + count:
+                    i = 8*MIB - offset
+                    check(buf[i:i+4] == b"\xd0\x0d\xfe\xed", "Unexpected U-Boot FIT marker")
+                digest.update(buf[:count])
+            value = digest.hexdigest()
+            check(reference is None or reference == value, "Loader readback changed")
+            check(expected is None or expected == value, "Loader does not match trusted SHA256")
+            reference = value
+            runs.append(dict(read_ns=elapsed, read_MiB_s=rate(END-START, elapsed)))
+    return dict(gpt=table, loader_offset=START, loader_bytes=END-START, sha256=reference,
+                trusted_reference=expected is not None, passes=runs)
+
+
+def raw_loader(disk, passes, expected, tick):
+    check(re.fullmatch("mmcblk[0-9]+", disk.name) and numeric(disk / "queue/logical_block_size") == 512,
+          "Expected a 512-byte MMC device")
+    dev = Path("/dev") / disk.name
+    number = text(disk / "dev")
+    node = dev.lstat()
+    check(stat.S_ISBLK(node.st_mode) and device_id(node.st_rdev) == number, "MMC device mismatch")
+    # The only block-device open in this program. No generic raw path parameter.
+    fd = os.open(dev, READ | os.O_NOATIME | os.O_DIRECT)
+    try:
+        opened = os.fstat(fd)
+        check(stat.S_ISBLK(opened.st_mode) and opened.st_rdev == node.st_rdev, "MMC device changed")
+        return loader(fd, numeric(disk / "size"), passes, expected, tick)
+    finally:
+        os.close(fd)
+
+
+def mount_fs(fd, ident, table=None, info=None, *, writable=True):
+    if info is None:
+        info = Path(f"/proc/self/fdinfo/{fd}").read_text()
+    if table is None:
+        table = Path("/proc/self/mountinfo").read_text()
+    ids = re.findall(r"^mnt_id:\s*([0-9]+)$", info, re.M)
+    check(len(ids) == 1, "Missing mount identity")
+    rows = [r.split() for r in table.splitlines() if r.split() and r.split()[0] == ids[0]]
+    check(len(rows) == 1, "Unidentified mount")
+    row = rows[0]
+    check(len(row) >= 10 and row[2] == ident and row[3] == "/" and "-" in row, "Mount must be direct")
+    check(not writable or "rw" in row[5].split(","), "Mount must be writable")
+    allowed = {"ext4", "xfs", "f2fs"}
+    if not writable:
+        allowed.update({"vfat", "exfat"})
+    i = row.index("-")
+    check(i+3 < len(row) and row[i+1] in allowed and (not writable or "rw" in row[i+3].split(",")),
+          "Unsupported or read-only filesystem")
+    return row[i+1]
+
+
+@contextlib.contextmanager
+def directory(name):
+    check(name.startswith("/") and all(s not in ("", ".", "..") for s in name.split("/")[1:]),
+          "Use an existing, canonical absolute test directory")
+    with contextlib.ExitStack() as stack:
+        fd = os.open("/", READ | os.O_DIRECTORY)
+        stack.callback(os.close, fd)
+        for item in name.split("/")[1:]:
+            fd = os.open(item, READ | os.O_DIRECTORY, dir_fd=fd)
+            stack.callback(os.close, fd)
+        yield fd
+
+
+def backing(kind, ident, devices, root=SYS, *, writable=True):
+    check(kind in ("emmc", "usb"), "No TF or unspecified writes")
+    part = (root / "dev/block" / ident).resolve(strict=True)
+    check((part / "partition").is_file() and text(part / "dev") == ident, "Direct partition required")
+    disk = part.parent
+    check(disk in devices and disk == (root / "block" / disk.name).resolve(strict=True),
+          "Partition does not belong to requested device")
+    check(not any((part / "holders").iterdir()) and not any((disk / "holders").iterdir()) and
+          (not writable or numeric(disk / "ro") == numeric(part / "ro") == 0), "Read-only or stacked storage")
+    if kind == "emmc":
+        check(re.fullmatch(r"mmcblk[0-9]+p2", part.name) and numeric(part / "partition") == 2 and
+              text(disk / "device/type") == "MMC" and "2a330000.mmc" in disk.parts and
+              numeric(disk / "removable") == 0, "Expected onboard eMMC partition 2")
+        check(devices[disk]["write_health_ok"], "eMMC wear warning or unavailable health data")
+    else:
+        check(re.fullmatch(r"sd[a-z]+[0-9]+", part.name) and devices[disk]["superspeed"] and
+              (not writable or devices[disk]["removable"] == numeric(disk / "removable") == 0),
+              "Only fixed SuperSpeed USB storage is eligible for writing")
+    return disk, part
+
+
+def free_space(fd, size, kind):
+    stats = os.fstatvfs(fd)
+    check(not stats.f_flag & os.ST_RDONLY, "Read-only filesystem")
+    free = stats.f_bavail * stats.f_frsize
+    capacity = stats.f_blocks * stats.f_frsize
+    reserve = max(1024*MIB, capacity // 10) if kind == "emmc" else max(128*MIB, min(1024*MIB, capacity // 10))
+    check(free >= reserve + size, "Insufficient free space on test filesystem")
+    return free
+
+
+def test_data(seed, index):
+    return hashlib.shake_256(b"R76S anonymous storage fixture v1" + seed + struct.pack("<I", index)).digest(MIB)
+
+
+def anonymous(directory_fd, mib, tick):
+    check(1 <= mib <= 128, "Invalid file allocation")
+    # O_EXCL prevents linking the anonymous inode into the namespace. No
+    # caller-supplied leaf name is ever opened, replaced, renamed or unlinked.
+    flags = os.O_TMPFILE | os.O_EXCL | os.O_DIRECT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW
+    fd = os.open(".", flags, 0o600, dir_fd=directory_fd)
+    try:
+        st = os.fstat(fd)
+        mode = fcntl.fcntl(fd, fcntl.F_GETFL)
+        check(stat.S_ISREG(st.st_mode) and st.st_nlink == st.st_size == 0 and st.st_uid == os.geteuid() and
+              not stat.S_IMODE(st.st_mode) & 0o077 and st.st_dev == os.fstat(directory_fd).st_dev and
+              mode & os.O_TMPFILE == os.O_TMPFILE and mode & os.O_DIRECT, "Not a fresh direct temporary file")
+        seed = os.urandom(16)
+        digest = hashlib.sha256()
+        write_ns = 0
+        with mmap.mmap(-1, MIB, flags=mmap.MAP_PRIVATE) as buf:
+            for i in range(mib):
+                tick()
+                data = test_data(seed, i)
+                digest.update(data)
+                buf[:] = data
+                t0 = time.monotonic_ns()
+                written = os.pwritev(fd, [buf], i*MIB)
+                write_ns += time.monotonic_ns() - t0
+                check(written == MIB, "Short temporary-file write")
+            t0 = time.monotonic_ns()
+            os.fdatasync(fd)
+            sync_ns = time.monotonic_ns() - t0
+            check(os.fstat(fd).st_size == mib*MIB, "Temporary file length mismatch")
+            runs = []
+            for order, indices in (("forward", range(mib)), ("reverse", reversed(range(mib)))):
+                elapsed = 0
+                for i in indices:
+                    tick()
+                    buf[:] = bytes(MIB)
+                    elapsed += direct_read(fd, buf, i*MIB, MIB)
+                    expected = test_data(seed, i)
+                    actual = buf[:]
+                    if actual != expected:
+                        pos = next(j for j, (a, b) in enumerate(zip(expected, actual)) if a != b)
+                        raise ValueError(f"File data mismatch at byte {i*MIB+pos} on {order} pass")
+                runs.append(dict(order=order, read_ns=elapsed, read_MiB_s=rate(mib*MIB, elapsed)))
+        return dict(file_bytes=mib*MIB, verified_bytes=2*mib*MIB, sha256=digest.hexdigest(), seed=seed.hex(),
+                    write_ns=write_ns, sync_ns=sync_ns, write_sync_MiB_s=rate(mib*MIB, write_ns+sync_ns),
+                    passes=runs)
+    finally:
+        os.close(fd)
+
+
+def io_count(disk, intid, irqs=None, task=None):
+    fields = text(disk / "stat").split()
+    check(len(fields) >= 11 and fields[2].isdigit() and fields[6].isdigit(), "Invalid block statistics")
+    if irqs is None:
+        irqs = Path("/proc/interrupts").read_text()
+    if task is None:
+        task = Path("/proc/self/io").read_text()
+    rows = irqs.splitlines()
+    check(rows and rows[0].split() == [f"CPU{i}" for i in range(8)], "Missing CPU columns in IRQ counters")
+    matches = [line.split() for line in rows[1:] if re.search(rf"\bGICv[23]\s+{intid}\s+Level\b", line)]
+    check(len(matches) == 1 and len(matches[0]) >= 12, "Unexpected storage interrupt mapping")
+    counts = dict(re.findall(r"^(read_bytes|write_bytes):\s*([0-9]+)$", task, re.M))
+    check(len(counts) == 2, "Missing task I/O counters")
+    return dict(device_read_bytes=512*int(fields[2]), device_write_bytes=512*int(fields[6]),
+                irq=sum(map(int, matches[0][1:9])), task_read_bytes=int(counts["read_bytes"]),
+                task_write_bytes=int(counts["write_bytes"]))
+
+
+def io_delta(before, after, read, write):
+    delta = {k: after[k]-n for k, n in before.items()}
+    check(min(delta.values()) >= 0 and delta["irq"] > 0, "Storage counters reset or IRQ did not advance")
+    check(delta["device_read_bytes"] >= read and delta["device_write_bytes"] >= write,
+          "Insufficient physical block traffic")
+    if not write:
+        check(delta["task_write_bytes"] == 0, "Unexpected write during read-only sample")
+    return delta
+
+
+def known_file(directory_fd, leaf, expected, tick):
+    check(leaf not in ("", ".", "..") and "/" not in leaf, "Invalid sample file name")
+    # Pin a regular inode before opening it. Even a replacement by a FIFO,
+    # device node or symlink cannot change the object referred to by this FD.
+    ref = os.open(leaf, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
+    with contextlib.ExitStack() as stack:
+        stack.callback(os.close, ref)
+        source = os.fstat(ref)
+        size = source.st_size
+        check(stat.S_ISREG(source.st_mode) and source.st_dev == os.fstat(directory_fd).st_dev and
+              MIB <= size <= 128*MIB and size % 4096 == 0 and source.st_blocks * 512 >= size,
+              "Need a non-sparse regular sample of 1 to 128 MiB, aligned to 4096")
+        fd = os.open(f"/proc/self/fd/{ref}", os.O_RDONLY | os.O_NOATIME | os.O_DIRECT | os.O_CLOEXEC)
+        stack.callback(os.close, fd)
+        check(os.path.samestat(source, os.fstat(fd)), "Sample changed before opening")
+        buf = stack.enter_context(mmap.mmap(-1, MIB, flags=mmap.MAP_PRIVATE))
+        passes = []
+        for _ in range(2):
+            digest = hashlib.sha256()
+            elapsed = 0
+            for offset in range(0, size, MIB):
+                tick()
+                n = min(MIB, size-offset)
+                elapsed += direct_read(fd, buf, offset, n)
+                digest.update(buf[:n])
+            check(digest.hexdigest() == expected, "Known file does not match trusted SHA256")
+            passes.append(dict(read_ns=elapsed, read_MiB_s=rate(size, elapsed)))
+        current = os.fstat(fd)
+        check((source.st_size, source.st_mtime_ns, source.st_ctime_ns) ==
+              (current.st_size, current.st_mtime_ns, current.st_ctime_ns), "Sample changed during reading")
+        return dict(file_bytes=size, verified_bytes=2*size, sha256=expected, passes=passes)
+
+
+def read_usb(name, expected, devices, tick):
+    parent, leaf = os.path.split(name)
+    with directory(parent) as fd:
+        ident = device_id(os.fstat(fd).st_dev)
+        fs = mount_fs(fd, ident, writable=False)
+        disk, part = backing("usb", ident, devices, writable=False)
+        before = io_count(disk, 293)
+        result = known_file(fd, leaf, expected, tick)
+        after = io_count(disk, 293)
+        result.update(fs=fs, partition=part.name, io=io_delta(before, after, result["verified_bytes"], 0))
+        check(mount_fs(fd, ident, writable=False) == fs and
+              backing("usb", ident, devices, writable=False) == (disk, part), "USB mount changed")
+        return result
+
+
+def file_test(kind, name, mib, devices, tick):
+    check(kind in ("emmc", "usb") and 1 <= mib <= 128, "File test requires eMMC or USB and 1 to 128 MiB")
+    with directory(name) as fd:
+        ident = device_id(os.fstat(fd).st_dev)
+        fs = mount_fs(fd, ident)
+        disk, part = backing(kind, ident, devices)
+        count = SYS / "fs/ext4" / part.name / "errors_count"
+        if fs == "ext4":
+            check(numeric(count) == 0, "Filesystem reports existing errors")
+        tick()
+        free = free_space(fd, mib*MIB, kind)
+        intid = 285 if kind == "emmc" else 293
+        before = io_count(disk, intid)
+        result = anonymous(fd, mib, tick)
+        after = io_count(disk, intid)
+        result.update(fs=fs, partition=part.name, free_before=free, anonymous=True,
+                      io=io_delta(before, after, 2*mib*MIB, mib*MIB))
+        if fs == "ext4":
+            check(numeric(count) == 0, "Filesystem errors during sample")
+        check(mount_fs(fd, ident) == fs and backing(kind, ident, devices) == (disk, part),
+              "Storage mount changed")
+        return result
+
+
+def mmc_test(kind, args, record, tick):
+    identity = mmc_disk(kind)
+    if identity is None:
+        record.update(status="unavailable", reason="No inserted card")
+        return
+    disk, card, host = identity
+    intid = MMC[kind][3]
+    schedulers = re.findall(r"\[([a-z0-9-]+)\]", text(disk / "queue/scheduler"))
+    record.update(disk=disk.name, host=host, platform=MMC[kind][0], driver=MMC[kind][1],
+                  capacity_bytes=numeric(disk / "size")*512, scheduler=schedulers[0] if schedulers else None,
+                  read_ahead_kib=numeric(disk / "queue/read_ahead_kb"), write_verified=False)
+    if kind == "emmc":
+        record["health"] = health(card)
+    tick()
+    before = io_count(disk, intid)
+    record["read_only"] = raw_loader(disk, args.passes, args.expected_loader_sha256, tick)
+    after = io_count(disk, intid)
+    record["read_only"]["io"] = io_delta(before, after, args.passes*(END-START), 0)
+    node = SYS / "kernel/debug" / host / "ios"
+    settings = ios(text(node)) if node.exists() else None
+    record["ios"] = settings
+    record["mode_verified"] = bool(settings and high_speed(kind, settings))
+    limitations = []
+    if not settings:
+        limitations.append("MMC debugfs timing unavailable")
+    elif not record["mode_verified"]:
+        limitations.append("Expected active high-speed bus mode or clock not observed")
+    if not record["read_only"]["gpt"]["backup_at_end"]:
+        limitations.append("Backup GPT does not point at physical disk end")
+    if args.temp_dir is not None:
+        check(kind == "emmc" and not limitations, "No file write with unresolved MMC checks")
+        record["file"] = file_test(kind, args.temp_dir, args.mib, {disk: record["health"]}, tick)
+        record["write_verified"] = True
+    check(mmc_disk(kind) == identity, "MMC device changed during test")
+    record.update(status="partial" if limitations else "passed", limitations=limitations)
+
+
+def usb_test(args, record, tick):
+    topology, devices = usb_inventory()
+    record.update(topology, write_verified=False)
+    check(record["dwc3"], "RK3576 DWC3 not bound")
+    if args.temp_dir is not None or args.known_file is not None:
+        if args.known_file is not None:
+            record["file"] = read_usb(args.known_file, args.expected_sha256, devices, tick)
+        else:
+            record["file"] = file_test("usb", args.temp_dir, args.mib, devices, tick)
+        check(usb_inventory() == (topology, devices), "USB device changed during test")
+        record.update(status="passed", write_verified=args.temp_dir is not None)
+        return
+    if not any(h["mbps"] >= 5000 for h in topology["xhci_roots"]):
+        record.update(status="unavailable", reason="No SuperSpeed xHCI root hub")
+    elif not any(item["mbps"] >= 5000 for item in topology["endpoints"]):
+        record.update(status="unavailable", reason="No real SuperSpeed endpoint")
+    else:
+        record.update(status="partial", reason="SuperSpeed endpoint present, no authorized data test")
+
+
+def guard(report):
+    ids = set(Path("/proc/device-tree/compatible").read_bytes().split(b"\0"))
+    check(os.geteuid() == 0 and os.uname().machine == "aarch64" and b"rockchip,rk3576" in ids and
+          ids & {b"friendlyelec,nanopi-r76s", b"friendlyarm,nanopi-r76s"}, "R76S host root required")
+    script = Path(__file__).resolve().with_name("r76s-monitor")
+    monitor = runpy.run_path(str(script if script.exists() else Path("/usr/local/sbin/r76s-monitor")))
+    release = os.uname().release
+    channels = monitor["CHANNELS"]
+    matches = [k for k in channels if release == k or release.startswith(k + "-")]
+    check(release in channels or len({tuple(channels[k]) for k in matches}) == 1, "Unknown thermal layout")
+    name = release if release in channels else max(matches, key=len)
+    report.update(cutoff_mC=82000, peak_mC={}, thermal_samples=0)
+    last = 0
+
+    def tick(force=False):
+        nonlocal last
+        now = time.monotonic()
+        if not force and now-last < 0.10:
+            return
+        last = now
+        values = monitor["temperatures"](Path("/sys/class/thermal"), name)
+        peaks = report["peak_mC"]
+        check(len(values) == 6 and (not peaks or peaks.keys() == values.keys()), "Thermal sensor lost")
+        for key, value in values.items():
+            peaks[key] = max(value, peaks.get(key, value))
+        report["thermal_samples"] += 1
+        check(-20000 < min(values.values()) <= max(values.values()) < 82000, "Thermal cutoff")
+    return tick
+
+
+def parse(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", choices=("all", "emmc", "tf", "usb"), default="all")
+    parser.add_argument("--passes", type=int, default=2, help="2 to 8 read-only loader passes on eMMC or TF")
+    parser.add_argument("--expected-loader-sha256", help="Trusted SHA256 of sectors 64 to 32767 inclusive")
+    parser.add_argument("--known-file", help="Read only this USB sample twice with --expected-sha256")
+    parser.add_argument("--expected-sha256", help="Trusted SHA256 of the authorized regular USB sample")
+    parser.add_argument("--temp-dir", help="Explicitly create one anonymous file here on selected eMMC or fixed USB")
+    parser.add_argument("--mib", type=int, help="Temporary file size, 1 to 128 MiB, default 32")
+    args = parser.parse_args(argv)
+    check(2 <= args.passes <= 8, "Read-only pass count must be 2 to 8")
+    if args.expected_loader_sha256 is not None:
+        check(args.target in ("emmc", "tf") and re.fullmatch(r"[0-9a-f]{64}", args.expected_loader_sha256),
+              "Expected a single MMC target and lowercase SHA256")
+    if args.known_file is not None or args.expected_sha256 is not None:
+        check(args.target == "usb" and args.temp_dir is None and args.known_file and args.expected_sha256 and
+              re.fullmatch(r"[0-9a-f]{64}", args.expected_sha256), "USB read-only file and SHA256 required")
+    if args.temp_dir is not None:
+        check(args.target in ("emmc", "usb") and args.temp_dir, "Specify exactly one eMMC or USB target, never TF")
+        args.mib = 32 if args.mib is None else args.mib
+        check(1 <= args.mib <= 128, "Use 1 to 128 MiB")
+    else:
+        check(args.mib is None, "Size only applies to explicit temporary file checks")
+    return args
+
+
+def interrupted(number, _frame):
+    raise InterruptedError("Timeout or signal " + str(number))
+
+
+def diagnostic(issue):
+    if isinstance(issue, OSError) and issue.errno is not None:
+        return f"OS error {issue.errno} ({os.strerror(issue.errno)})"
+    return str(issue)
+
+
+def main():
+    args = parse()
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGALRM):
+        signal.signal(sig, interrupted)
+    signal.alarm(180)
+    report = dict(schema=1, kernel=os.uname().release, utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                  read_only=args.temp_dir is None, checks={}, status="failed")
+    start = time.monotonic()
+    try:
+        tick = guard(report)
+        selected = ("emmc", "tf", "usb") if args.target == "all" else (args.target,)
+        for target in selected:
+            tick(True)
+            item = report["checks"][target] = dict(status="failed")
+            try:
+                if target == "usb":
+                    usb_test(args, item, tick)
+                else:
+                    mmc_test(target, args, item, tick)
+            except InterruptedError:
+                raise
+            except (ValueError, OSError) as issue:
+                item.update(status="failed", reason=diagnostic(issue))
+            tick(True)
+        statuses = {v["status"] for v in report["checks"].values()}
+        if statuses == {"passed"}:
+            report["status"] = "passed"
+        elif "failed" not in statuses:
+            report["status"] = "partial"
+    except (Exception, KeyboardInterrupt) as err:
+        report.update(status="failed", reason=diagnostic(err))
+    finally:
+        signal.alarm(0)
+        report.update(elapsed_s=round(time.monotonic()-start, 6))
+        print(json.dumps(report, allow_nan=False, indent=2))
+    return {"passed": 0, "failed": 1, "partial": 2}[report["status"]]
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as issue:
+        sys.exit("Stopped: " + str(issue))

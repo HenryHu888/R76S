@@ -1,0 +1,159 @@
+#!/usr/bin/python3
+"""Read-only R76S telemetry. With --json emit one JSON object per line, including a final summary."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+# In TSADC channel order, not thermal_zone<N> order. These are DT labels.
+CHANNELS={
+    "6.18.71-r76s":("package","bigcore","littlecore","gpu","npu","ddr"),
+    "6.12.81-r76s-media":("soc","bigcore","little-core","ddr","npu","gpu")
+}
+CHANNELS.update({kernel+"-r13": names for kernel,names in CHANNELS.items()})
+GOV=("performance","schedutil","powersave","ondemand","simple_ondemand","userspace",
+     "conservative","passive","dmc_ondemand","rknpu_ondemand","simple_ondemand_gpu")
+def read(p):
+    try:
+        return p.read_text(errors="replace").rstrip("\n\0")
+    except OSError:
+        return ""
+
+def numeric(path,lo=0,hi=10**10):
+    s=read(path)
+    if re.fullmatch(r"-?[0-9]{1,14}",s) and lo<=int(s)<=hi:
+        return int(s)
+    return None
+
+def temperatures(zones,kernel):
+    """Return exactly six entries (mC) or fail closed. Never substitute another channel."""
+    if kernel not in CHANNELS:
+        raise ValueError("unknown R76S TSADC layout")
+    names=[name+"-thermal" for name in CHANNELS[kernel]]
+    values=dict.fromkeys(names)
+    for p in zones.glob("thermal_zone[0-9]*"):
+        key=read(p/"type")
+        if key not in values:
+            continue
+        if values[key] is not None:
+            raise ValueError("duplicate TSADC zone "+key)
+        value=numeric(p/"temp",-19999,149999)
+        if value is None:
+            raise ValueError("invalid TSADC zone "+key)
+        values[key]=value
+    missing=[name for name in names if values[name] is None]
+    if missing:
+        raise ValueError("missing TSADC zones "+", ".join(missing))
+    return values
+
+def clocks(sysfs):
+    values={}
+    for name in ("policy0","policy4"):
+        p=sysfs/"devices/system/cpu/cpufreq"/name
+        gov=read(p/"scaling_governor")
+        src="cpuinfo_cur_freq"
+        cur=numeric(p/src,1,4000000)
+        if cur is None:
+            src="scaling_cur_freq"
+            cur=numeric(p/src,1,4000000)
+        values[name]={"cur_Hz":cur*1000 if cur else None,"source":src if cur else None,
+                      "governor":gov if gov in GOV else None,
+                      "max_Hz":(numeric(p/"scaling_max_freq",1,4000000) or 0)*1000 or None}
+    for p in (sysfs/"class/devfreq").glob("*"):
+        dev={"27800000.gpu":"gpu","27700000.npu":"npu","27700000.rknpu":"npu","dmc":"dmc"}.get(p.name)
+        if dev is None:
+            continue
+        gov=read(p/"governor")
+        cur=numeric(p/"cur_freq")
+        values[dev]={"cur_Hz":cur,"source":"cur_freq" if cur is not None else None,
+                     "governor":gov if gov in GOV else None,"max_Hz":numeric(p/"max_freq")}
+    values.update(clock_tree(sysfs))
+    return values
+
+def clock_tree(sysfs):
+    # Debugfs is optional. Use a fixed list, with no mounts or control writes.
+    # These are CCF and firmware reports, not an oscillator measurement.
+    root=sysfs/"kernel/debug/clk"
+    result={}
+    for name in ("scmi_armclkl","scmi_armclkb","clk_gpu_src_pre","clk_gpu",
+                 "scmi_clk_gpu","scmi_clk_npu","scmi_clk_ddr"):
+        path=root/name
+        hz=numeric(path/"clk_rate",1,5000000000)
+        if hz is None:
+            continue
+        parent=read(path/"clk_parent")
+        result[name]={"cur_Hz":hz,"source":"clk_rate","max_Hz":None,"governor":None,
+            "enable_count":numeric(path/"clk_enable_count",0,100000),
+            "parent":parent if parent in ("gpll","cpll","aupll","spll","clk_gpu_src_pre") else None}
+    return result
+
+def collect(sysfs,kernel):
+    t=temperatures(sysfs/"class/thermal",kernel)
+    return {"temperature_mC":t,"clocks":clocks(sysfs),"hottest_mC":max(t.values())}
+
+def series(sysfs,kernel,seconds,ms,as_json):
+    start=time.monotonic()
+    peaks={}
+    minima={}
+    maxima={}
+    counts={}
+    n=0
+    while True:
+        snap=collect(sysfs,kernel)
+        n+=1
+        for name,t in snap["temperature_mC"].items():
+            peaks[name]=max(t,peaks.get(name,t))
+        for name,values in snap["clocks"].items():
+            hz=values["cur_Hz"]
+            if hz is not None:
+                counts[name]=counts.get(name,0)+1
+                minima[name]=min(hz,minima.get(name,hz))
+                maxima[name]=max(hz,maxima.get(name,hz))
+        elapsed=round(time.monotonic()-start,3)
+        if as_json:
+            print(json.dumps(dict(kind="sample",seconds=elapsed,kernel=kernel,**snap)),flush=True)
+        else:
+            sensors=" ".join(f"{i}/{k.removesuffix('-thermal')}={v/1000:.1f}" for i,(k,v) in enumerate(snap["temperature_mC"].items()))
+            def mhz(hz):
+                return f"{hz/1e6:.1f}" if hz is not None else "-"
+            freq=" ".join(f"{k}={mhz(v['cur_Hz'])}/{mhz(v['max_Hz'])}" for k,v in snap["clocks"].items())
+            print(f"{elapsed:8.3f}s   C {sensors}   MHz(current/limit) {freq}",flush=True)
+        if not seconds or time.monotonic()>=start+seconds:
+            break
+        due=min(start+seconds,start+n*ms/1000)
+        time.sleep(max(0,due-time.monotonic()))
+    summary=dict(kind="summary",kernel=kernel,samples=n,seconds=elapsed,peak_mC=peaks,
+                 min_reported_Hz=minima,max_reported_Hz=maxima,clock_samples=counts,
+                 reached_85C=max(peaks.values())>=85000)
+    if as_json:
+        print(json.dumps(summary))
+    else:
+        print(f"{n} samples, peak {max(peaks.values())/1000:.1f} C. DT labels, driver reports only.")
+    return summary
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seconds",type=int,help="1 to 86400 seconds, default one reading")
+    parser.add_argument("--interval-ms",type=int,default=1000,help="250 to 5000 ms, default 1000")
+    parser.add_argument("--json",action="store_true",help="include sources, limits, governors and per-channel peaks")
+    args=parser.parse_args()
+    if args.seconds is not None and not 1<=args.seconds<=86400:
+        parser.error("seconds out of range")
+    if not 250<=args.interval_ms<=5000:
+        parser.error("interval out of range")
+    ids=set(read(Path("/proc/device-tree/compatible")).split("\0"))
+    if "rockchip,rk3576" not in ids or not ids & {"friendlyarm,nanopi-r76s","friendlyelec,nanopi-r76s"}:
+        raise SystemExit("Stopped: R76S hardware required")
+    try:
+        series(Path("/sys"),os.uname().release,args.seconds,args.interval_ms,args.json)
+    except (ValueError,OSError) as e:
+        raise SystemExit(f"Stopped: {e}") from None
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+if __name__=="__main__":
+    sys.exit(main())

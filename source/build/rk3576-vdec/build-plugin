@@ -1,0 +1,31 @@
+#!/bin/bash
+# Compile only Debian's V4L2 request plugin against the unchanged 1.26.2 libraries.
+set -euo pipefail
+cd /var/tmp/r76s-vdec
+[[ $(dpkg --print-architecture) == arm64 ]]
+apt-get -o APT::Update::Error-Mode=any -o Acquire::Languages=none update
+apt-get -y --no-install-recommends --no-remove install \
+    gcc libc6-dev pkg-config libgudev-1.0-dev libgstreamer1.0-dev \
+    libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-0=1.26.2-3+deb13u4
+[[ $(pkg-config --modversion gstreamer-video-1.0) == 1.26.2 ]]
+pkgs=(gstreamer-allocators-1.0 gstreamer-pbutils-1.0 gstreamer-base-1.0 gstreamer-video-1.0 gudev-1.0)
+read -ra flags <<<"$(pkg-config --cflags "${pkgs[@]}")"
+read -ra libs <<<"$(pkg-config --libs "${pkgs[@]}")"
+(
+    cd src/sys/v4l2codecs
+    sources=(*.c)
+    gcc -march=armv8-a -O2 -fPIC -D_FORTIFY_SOURCE=2 -fstack-protector-strong -shared \
+        -Wl,--no-undefined,-z,relro,-z,now -Werror=implicit-function-declaration \
+        -I. -I../../gst-libs -DHAVE_MAKEDEV_IN_SYSMACROS=1 \
+        '-DVERSION="1.26.2"' '-DPACKAGE="gst-plugins-bad"' \
+        '-DGST_PACKAGE_NAME="R76S GStreamer Bad Plugins"' \
+        '-DGST_PACKAGE_ORIGIN="https://gstreamer.freedesktop.org/"' \
+        "${flags[@]}" -o ../../../libgstv4l2codecs.so "${sources[@]}" \
+        -l:libgstcodecs-1.0.so.0 -l:libgstcodecparsers-1.0.so.0 "${libs[@]}"
+)
+read -ra libs <<<"$(pkg-config --libs --cflags gstreamer-allocators-1.0 gstreamer-app-1.0 gstreamer-video-1.0)"
+gcc -x c - -Wall -Wextra -Werror -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
+    -Wl,-z,now,-z,relro -o vdec-dmabuf "${libs[@]}" <vdec-dmabuf.c
+# shellcheck disable=SC2016
+dpkg-query -W -f='${binary:Package}\t${Version}\n' | sort >build-packages.tsv
+sha256sum libgstv4l2codecs.so vdec-dmabuf

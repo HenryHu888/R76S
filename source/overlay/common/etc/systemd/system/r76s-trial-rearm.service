@@ -1,0 +1,17 @@
+[Unit]
+Description=Verify a previously accepted R76S trial and defer its next request
+After=networking.service r76s-tune.service r76s-lan.service ssh.service pveproxy.service pvedaemon.service pvestatd.service pvescheduler.service
+ConditionKernelCommandLine=r76s.trial
+ConditionPathExists=/etc/r76s/preferred-profile
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/r76s-profile --auto
+TimeoutStartSec=45s
+Restart=on-failure
+RestartSec=8s
+# Last attempt ends before the separate 240-second rollover timer.
+
+[Install]
+WantedBy=multi-user.target

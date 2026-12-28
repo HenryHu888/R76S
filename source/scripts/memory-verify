@@ -1,0 +1,393 @@
+#!/usr/bin/python3
+"""Supervise verified parallel ARM64 memory traffic and RK3576 channel counters."""
+import argparse
+import contextlib
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import runpy
+import select
+import signal
+import subprocess as sp
+import sys
+import time
+
+MIB = 1 << 20
+CUTOFF = 82000
+HELPERS = Path(__file__).resolve().parent
+INSTALLED = Path("/usr/local/libexec/r76s/memory-verify-run")
+PHASES = {"I": "initialize", "W": "write", "R": "read_compare", "C": "copy"}
+EVENTS = ("high", "max", "oom", "oom_kill")
+
+
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def select_cpus(allowed, cpus=None, workers=None):
+    check(allowed and set(allowed) <= set(range(8)), "Expected RK3576 CPU affinity")
+    if cpus is not None:
+        check(workers is None and re.fullmatch(r"[0-7](?:-[0-7])?(?:,[0-7](?:-[0-7])?)*", cpus),
+              "Expected one CPU list such as 4-7 or 0,4")
+        selected = []
+        for part in cpus.split(","):
+            ends = list(map(int, part.split("-")))
+            check(ends[0] <= ends[-1], "Descending CPU range")
+            selected.extend(range(ends[0], ends[-1] + 1))
+        check(len(set(selected)) == len(selected) and set(selected) <= set(allowed),
+              "CPU unavailable in caller affinity or duplicated")
+        return selected
+    preferred = [cpu for cpu in (4, 5, 6, 7, 0, 1, 2, 3) if cpu in allowed]
+    count = min(4, len(preferred)) if workers is None else workers
+    check(1 <= count <= len(preferred), "Worker count exceeds caller affinity or is zero")
+    return preferred[:count]
+
+
+def layout(channels, release):
+    if release in channels:
+        return release
+    candidates = [k for k in channels if release.startswith(k + "-")]
+    check(len({tuple(channels[k]) for k in candidates}) == 1, "Unknown or ambiguous thermal layout")
+    return max(candidates, key=len)
+
+
+def dt_memory(dt):
+    def cells(name):
+        value = (dt / name).read_bytes()
+        n = int.from_bytes(value, "big")
+        check(len(value) == 4 and n in (1, 2), "Invalid device tree cells")
+        return n * 4
+    addr, size = cells("#address-cells"), cells("#size-cells")
+    step, regions = addr + size, []
+    for node in dt.glob("memory*"):
+        if not re.fullmatch("memory(?:@[0-9a-fA-F,]+)?", node.name) or not node.is_dir():
+            continue
+        if (node / "status").exists() and (node / "status").read_bytes().rstrip(b"\0") not in (b"ok", b"okay"):
+            continue
+        check((node / "device_type").read_bytes().rstrip(b"\0") == b"memory", "Invalid memory node")
+        reg = (node / "reg").read_bytes()
+        check(reg and len(reg) % step == 0, "Incomplete memory range")
+        for i in range(0, len(reg), step):
+            start = int.from_bytes(reg[i:i+addr], "big")
+            length = int.from_bytes(reg[i+addr:i+step], "big")
+            if length:
+                regions.append((start, start + length))
+    regions.sort()
+    check(regions and all(a[1] <= b[0] for a, b in zip(regions, regions[1:])),
+          "Missing or overlapping device tree memory")
+    return dict(dt_range_count=len(regions), dt_memory_bytes=sum(end - start for start, end in regions))
+
+
+def kib(text, name):
+    match = re.search(r"(?m)^" + re.escape(name) + r":\s*([0-9]+)\s+kB$", text)
+    check(match, "Missing memory field " + name)
+    return int(match[1]) * 1024
+
+
+def vm_counters():
+    values = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
+    check(set(values) >= {"pswpout", "oom_kill"}, "Missing host swap or OOM counters")
+    return {k: int(values[k]) for k in ("pswpout", "oom_kill")}
+
+
+def groups(proc=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup")):
+    names = [line[3:] for line in proc.read_text().splitlines() if line.startswith("0::/")]
+    check(len(names) == 1 and ".." not in Path(names[0]).parts and (root / "cgroup.controllers").exists(),
+          "Cgroup v2 host required")
+    paths = []
+    node = root / names[0].lstrip("/")
+    while True:
+        check(node.is_dir(), "Cgroup disappeared")
+        fields = [node / ("memory." + name) for name in ("current", "max", "high", "events")]
+        if any(f.exists() for f in fields):
+            check(all(f.is_file() for f in fields), "Incomplete memory controller")
+            paths.append(node)
+        if node == root:
+            return paths
+        node = node.parent
+
+
+def group_read(node):
+    current = int((node / "memory.current").read_text())
+    limits = [(node / ("memory." + n)).read_text().strip() for n in ("high", "max")]
+    cap = min((int(n) for n in limits if n != "max"), default=None)
+    events = dict(line.split() for line in (node / "memory.events").read_text().splitlines())
+    check(current >= 0 and (cap is None or cap >= 0) and set(events) >= set(EVENTS),
+          "Invalid memory controller")
+    return current, cap, {k: int(events[k]) for k in EVENTS}
+
+
+class Guard:
+    def __init__(self, record, cpus, size, temperature, nodes):
+        self.record = record
+        self.size = size
+        self.cpus = set(cpus)
+        self.temperature = temperature
+        self.nodes = nodes
+        self.initial = None
+        self.start_events = []
+        record.update(peak_mC={}, samples=0, min_available_bytes=None, peak_worker_rss_bytes=0,
+                      cutoff_mC=CUTOFF, cgroup_levels=len(nodes), min_cgroup_headroom_bytes=None)
+
+    def sample(self, pid=None):
+        mem = Path("/proc/meminfo").read_text()
+        status = Path(f"/proc/{pid}/status").read_text() if pid else None
+        self.update(mem, status, vm_counters(), [group_read(g) for g in self.nodes],
+                    self.temperature(), os.sched_getaffinity(0))
+
+    def update(self, mem, status, vm, levels, temperatures, affinity):
+        r = self.record
+        r["samples"] += 1
+        check(self.cpus <= affinity, "Worker CPU no longer allowed")
+        peaks = r["peak_mC"]
+        check(len(temperatures) == 6 and "ddr-thermal" in temperatures and
+              (not peaks or peaks.keys() == temperatures.keys()), "Missing thermal sensor")
+        for key, value in temperatures.items():
+            peaks[key] = max(peaks.get(key, value), value)
+        check(-20000 < min(temperatures.values()) <= max(temperatures.values()) < CUTOFF,
+              "Temperature invalid or at cutoff")
+        total, available = kib(mem, "MemTotal"), kib(mem, "MemAvailable")
+        check(0 < available <= total, "Invalid MemAvailable")
+        reserve = max(2048 * MIB, total // 5)
+        check(self.size <= total * 3 // 4, "Test exceeds 75% of kernel-visible memory")
+        if self.initial is None:
+            self.initial = vm.copy()
+            self.start_events = [events.copy() for _, _, events in levels]
+            r.update(mem_total_bytes=total, reserve_bytes=reserve, initial_available_bytes=available)
+        check(total == r["mem_total_bytes"], "Memory capacity changed")
+        r["min_available_bytes"] = min(r["min_available_bytes"] or available, available)
+        r["vm_event_delta"] = {k: vm[k] - v for k, v in self.initial.items()}
+        check(not any(r["vm_event_delta"].values()), "Host swap-out or OOM counter changed")
+        rss = kib(status, "VmRSS") if status else 0
+        r["peak_worker_rss_bytes"] = max(r["peak_worker_rss_bytes"], rss)
+        if status:
+            check(kib(status, "VmSwap") == 0, "Worker memory was swapped")
+        pending = max(0, self.size - rss) + 64 * MIB
+        check(available >= reserve + pending, "Insufficient MemAvailable reserve")
+        for (used, cap, events), initial in zip(levels, self.start_events, strict=True):
+            check(events == initial, "Cgroup memory pressure or OOM event")
+            if cap is not None:
+                headroom = cap - used
+                old = r["min_cgroup_headroom_bytes"]
+                r["min_cgroup_headroom_bytes"] = min(old, headroom) if old is not None else headroom
+                check(headroom >= pending + max(128 * MIB, cap // 8), "Insufficient cgroup headroom")
+
+
+def validate_phase(obj, phase, size, seconds, elapsed_ns):
+    check(set(obj) == {"event", "passes", "kernel_ns", "wall_ns", "read_bytes", "write_bytes",
+                       "verified_bytes", "resident_pages"} and obj["event"] == phase and
+          all(type(v) is int and v >= 0 for k, v in obj.items() if k != "event"), "Invalid phase record")
+    passes, timed, wall = obj["passes"], obj["kernel_ns"], obj["wall_ns"]
+    check(passes >= 1 and 0 < timed <= wall <= elapsed_ns * 1.01 + 1000000, "Invalid phase time")
+    check(passes == 2 if phase == "I" else wall >= seconds * 10**9 // 3, "Incomplete phase")
+    n = passes * size
+    read = n if phase == "R" else (n // 2 if phase == "C" else 0)
+    check(obj["read_bytes"] == read and obj["write_bytes"] == n-read and obj["verified_bytes"] == n,
+          "Incorrect transfer or verification count")
+    check(obj["resident_pages"] * os.sysconf("SC_PAGESIZE") == size, "Incomplete resident set")
+    obj.update(stream_MiB_s=round(n * 1e9 / MIB / timed, 3), verified_MiB_s=round(n * 1e9 / MIB / wall, 3))
+
+
+def ddr_summary(driver, readings):
+    check(len(readings) >= 2, "Missing DDR readings")
+
+    def interval(i, j):
+        t, a = readings[i]
+        u, b = readings[j]
+        return driver["summarize"](a, b, u - t)
+    total = interval(0, -1)
+    check(all(total[ch][direction + "_bytes"] > 0 for ch in ("channel0", "channel1")
+              for direction in ("read", "write")), "Both DDR channels must show read and write traffic")
+    last, windows = 0, 0
+    for i in range(1, len(readings)):
+        if i < len(readings)-1 and readings[-1][0] - readings[i][0] < 250000000:
+            continue
+        interval(last, i)
+        last = i
+        windows += 1
+    total["validated_windows"] = windows
+    return total
+
+
+class Counters:
+    def __init__(self, stack, cpus, ddr, cycles, record):
+        self.bench = runpy.run_path(str(HELPERS / "r76s-bench"))
+        self.driver = runpy.run_path(str(HELPERS / "r76s-ddr")) if ddr else None
+        self.fds = {}
+        self.active = False
+        if self.driver:
+            self.identity = self.driver["selected"]()
+            self.fd = stack.enter_context(self.driver["measurement_group"](*self.identity))
+            record.update(ddr_pmu_cpu=self.identity[1], ddr_scope="whole SoC including preparation and checking")
+        if cycles:
+            kinds = self.bench["pmu_types"]()
+            for cpu in cpus:
+                self.fds[cpu] = self.bench["cycle_fd"](cpu, kinds[cpu])
+                stack.callback(os.close, self.fds[cpu])
+            record["cpu_pmu_scope"] = "all activity on selected CPUs"
+
+    def start(self):
+        self.active = True
+        if self.fds:
+            self.first = self.bench["cycle_read"](self.fds)
+        if self.driver:
+            self.readings = []
+            self.bench["record_ddr"](self.driver, self.fd, self.readings)
+
+    def poll(self):
+        if self.active and self.driver and time.monotonic_ns() - self.readings[-1][0] >= 750000000:
+            self.bench["record_ddr"](self.driver, self.fd, self.readings)
+
+    def finish(self, obj):
+        if self.driver:
+            self.bench["record_ddr"](self.driver, self.fd, self.readings)
+            check(self.driver["selected"]() == self.identity, "DDR PMU changed CPU or type")
+            obj["ddr"] = ddr_summary(self.driver, self.readings)
+        if self.fds:
+            last = self.bench["cycle_read"](self.fds)
+            obj["cpu_pmu"] = {cpu: self.bench["cycle_delta"](self.first[cpu], last[cpu]) for cpu in self.fds}
+        self.active = False
+
+
+def stop(child):
+    if child.poll() is not None:
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, sig)
+        try:
+            child.wait(timeout=2)
+            return
+        except sp.TimeoutExpired:
+            continue
+    raise ValueError("Worker process failed to stop")
+
+
+def supervise(binary, cpus, mib, seconds, guard, counters, record):
+    start = time.monotonic()
+    size = mib * MIB
+    record["phases"] = {}
+    guard.sample()
+    command = [binary, str(os.getpid()), str(mib), str(seconds), *map(str, cpus)]
+    p = sp.Popen(command, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+                 stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.STDOUT, start_new_session=True, bufsize=0)
+
+    def receive(timeout):
+        deadline, data = time.monotonic() + timeout, bytearray()
+        while time.monotonic() < deadline:
+            if select.select([p.stdout], [], [], 0.10)[0]:
+                chunk = os.read(p.stdout.fileno(), 4096)
+                check(chunk, "Unexpected worker exit " + str(p.poll()))
+                data.extend(chunk)
+                check(len(data) < 4096, "Oversized worker record")
+                if b"\n" in data:
+                    text = data.decode("ascii", errors="replace").strip()
+                    check(not text.startswith("FAIL "), text)
+                    event = json.loads(text)
+                    check(type(event) is dict, "Malformed worker event")
+                    return event
+            else:
+                guard.sample(p.pid)
+                counters.poll()
+        raise ValueError("Worker timeout")
+
+    try:
+        check(receive(5) == dict(event="mapped", bytes=size, cpus=cpus), "Incorrect mapping or CPU bindings")
+        for phase, name in PHASES.items():
+            guard.sample(p.pid)
+            if phase != "I":
+                counters.start()
+            begin = time.monotonic_ns()
+            p.stdin.write(phase.encode("ascii"))
+            obj = receive((seconds/3 if phase != "I" else 0) + 30 + mib/64)
+            elapsed = time.monotonic_ns() - begin
+            validate_phase(obj, phase, size, seconds, elapsed)
+            record["phases"][name] = obj
+            if phase != "I":
+                counters.finish(obj)
+            guard.sample(p.pid)
+        p.stdin.write(b"Q")
+        check(p.wait(timeout=4) == 0 and not p.stdout.read(1024), "Unexpected worker result")
+    finally:
+        try:
+            stop(p)
+        finally:
+            p.stdin.close()
+            p.stdout.close()
+            record.update(elapsed_s=round(time.monotonic()-start, 4), returncode=p.returncode)
+    guard.sample()
+
+
+def board(record):
+    dt = Path("/proc/device-tree")
+    ids = set((dt / "compatible").read_bytes().split(b"\0"))
+    check(os.geteuid() == 0 and os.uname().machine == "aarch64" and b"rockchip,rk3576" in ids and
+          ids & {b"friendlyarm,nanopi-r76s", b"friendlyelec,nanopi-r76s"}, "R76S host root required")
+    record.update(dt_memory(dt))
+    profile = re.search(r"\br76s\.profile=(stock|open|turbo|bsp)\b", Path("/proc/cmdline").read_text())
+    record["profile"] = profile[1] if profile else None
+    monitor = runpy.run_path(str(HELPERS / "r76s-monitor"))
+    selected = layout(monitor["CHANNELS"], os.uname().release)
+    return lambda: monitor["temperatures"](Path("/sys/class/thermal"), selected)
+
+
+def interrupted(number, _frame):
+    raise InterruptedError("Interrupted by signal " + str(number))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mib", type=int, default=512, help="Total allocation 8-12288 MiB including both buffers")
+    parser.add_argument("--seconds", type=int, default=30, help="3-1800 seconds total goal plus warm-up and final passes")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--cpus", help="Distinct CPU IDs within existing affinity, e.g. 4-7 or 0,4")
+    group.add_argument("--workers", type=int, help="Prefer allowed A72 CPUs, default up to 4 threads")
+    parser.add_argument("--cycles", action="store_true", help="Measure CPU PMUs on the selected cores")
+    parser.add_argument("--no-ddr", action="store_true", help="CPU-only diagnostics, exit 2, no DDR acceptance")
+    parser.add_argument("--out", type=Path, required=True, help="New JSON report")
+    args = parser.parse_args()
+    check(8 <= args.mib <= 12288 and 3 <= args.seconds <= 1800, "Invalid allocation or duration")
+    allowed = os.sched_getaffinity(0)
+    cpus = select_cpus(allowed, args.cpus, args.workers)
+    binary = INSTALLED if HELPERS == Path("/usr/local/sbin") else HELPERS / "memory-verify-run"
+    check(args.out.parent.is_dir() and not args.out.exists() and not args.out.is_symlink(), "Use a new report path")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupted)
+    record = dict(schema=1, status="failed", kernel=os.uname().release, cpus=cpus, allowed=sorted(allowed),
+                  mib=args.mib, seconds=args.seconds, page_size=os.sysconf("SC_PAGESIZE"), cycles=args.cycles,
+                  utc=datetime.datetime.now(datetime.timezone.utc).isoformat(), ddr_requested=not args.no_ddr)
+    with args.out.open("x") as report:
+        try:
+            temp = board(record)
+            record["helper_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+            guard = Guard(record, cpus, args.mib * MIB, temp, groups())
+            with contextlib.ExitStack() as stack:
+                counters = Counters(stack, cpus, not args.no_ddr, args.cycles, record)
+                supervise(binary, cpus, args.mib, args.seconds, guard, counters, record)
+            record["status"] = "cpu_only" if args.no_ddr else "passed"
+        except (Exception, KeyboardInterrupt) as exc:
+            record["failure"] = str(exc)
+            raise
+        finally:
+            json.dump(record, report, allow_nan=False, indent=2)
+            report.write("\n")
+    for name, obj in record["phases"].items():
+        if name == "initialize":
+            continue
+        print(name, "stream MiB/s", obj["stream_MiB_s"], "verified bytes", obj["verified_bytes"],
+              "passes", obj["passes"], flush=True)
+    print(record["status"], "CPUs", cpus, "peak mC", max(record["peak_mC"].values()), "report", args.out)
+    return 2 if args.no_ddr else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError, KeyboardInterrupt, sp.SubprocessError) as issue:
+        sys.exit("Stopped: " + str(issue))

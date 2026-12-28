@@ -1,0 +1,53 @@
+#!/bin/bash
+# Offline, build-only extraction of Debian's Vulkan headers and shader tools.
+set -euo pipefail
+cd /repo
+src=/repo/build/r76s-gpu-verify
+dir=/build/r13-onnx/gpu-verify
+mkdir -p "$dir"
+exec 8>"$dir/.lock"
+flock -n 8 || { echo 'A GPU verifier build is already running' >&2; exit 1; }
+[[ $(dpkg --print-architecture) == arm64 ]]
+work=$(mktemp -d "$dir/.build.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+extra=()
+target=$dir/stage
+if (($#)); then
+    [[ $# == 2 && $1 == --lab && $2 == "$dir"/.test.*/lab && ! -e $2 ]]
+    [[ $(realpath -e "${2%/*}") == "${2%/*}" ]]
+    target=$2
+    extra=(-DR76S_LAB)
+fi
+(cd work/downloads; awk '{print $1"  "$2}' "$src/sources.lock" | sha256sum -c --strict)
+while read -r _ file _; do
+    dpkg-deb -x "work/downloads/$file" "$work/tools"
+done <"$src/sources.lock"
+mkdir "$work/out"
+(
+    cd "$work"
+    export PATH=$work/tools/usr/bin:$PATH
+    export LD_LIBRARY_PATH=$work/tools/usr/lib/aarch64-linux-gnu
+    python3 -IB "$src/shaders.py"
+    g++ -std=c++17 -Wall -Wextra -Werror -Wformat=2 -O2 -D_FORTIFY_SOURCE=3 \
+        -fstack-protector-strong -fstack-clash-protection -fPIE -pie -mbranch-protection=standard \
+        -march=armv8-a -mtune=cortex-a72.cortex-a53 -Wl,-z,relro,-z,now -s \
+        -I"$work/tools/usr/include" -I"$work" "${extra[@]}" "$src"/{main,gles,vulkan}.cpp \
+        -lEGL -lGLESv2 -l:libvulkan.so.1 -o out/gpu-verify-run
+)
+if (("${#extra[@]}")); then
+    install -m755 "$work/out/gpu-verify-run" "$target"
+    echo 'Built software-only test helper outside production stage'
+    exit 0
+fi
+if grep -aEq 'LAB_SOFTWARE|R76S_TEST_CORRUPT' "$work/out/gpu-verify-run"; then
+    echo 'Refusing to stage a lab executable' >&2
+    exit 1
+fi
+install -m755 scripts/gpu-verify "$work/out/r76s-gpu-verify"
+sha256sum build/r76s-gpu-verify/* scripts/gpu-verify scripts/gpu-verify-build >"$work/out/INPUTS.sha256"
+(cd "$work/out"; sha256sum gpu-verify-run r76s-gpu-verify INPUTS.sha256 >SHA256SUMS; sha256sum -c --strict SHA256SUMS)
+if [[ -d $target ]]; then
+    mv "$target" "$dir/previous-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+fi
+mv "$work/out" "$target"
+echo 'PASS hardware-only Mali-G52 render checker and validated SPIR-V'

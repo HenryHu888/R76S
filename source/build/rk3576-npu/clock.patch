@@ -1,0 +1,69 @@
+--- a/src/rknpu_devfreq.c
++++ b/src/rknpu_devfreq.c
+@@ -11,6 +11,7 @@
+ 
+ #include <linux/version.h>
+ #include <linux/clk.h>
++#include <linux/of.h>
+ #include <linux/devfreq.h>
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+ #include <linux/devfreq-governor.h>
+@@ -62,6 +63,49 @@
+ /*  devfreq profile callbacks                                         */
+ /* ------------------------------------------------------------------ */
+ 
++/* clk_change_rate() cannot propagate a provider's firmware refusal.
++ * Never publish a rejected frequency to devfreq or the NPU UAPI. Only
++ * retry lower, valid OPPs on RK3576 and keep the regulator under OPP
++ * control. Both known PLL tables support 800 MHz.
++ */
++static int r76s_npu_apply_opp(struct device *dev, struct clk *clk,
++			      unsigned long *freq, unsigned long *volt)
++{
++	struct dev_pm_opp *opp;
++	unsigned long actual, lower;
++	int ret;
++
++	for (;;) {
++		ret = dev_pm_opp_set_rate(dev, *freq);
++		if (ret || !of_device_is_compatible(dev->of_node,
++						     "rockchip,rk3576-rknpu"))
++			return ret;
++
++		actual = clk_get_rate(clk);
++		if (actual == *freq)
++			return 0;
++
++		if (!actual || actual > *freq ||
++		    (*freq != 950000000 && *freq != 900000000))
++			return -EIO;
++
++		lower = *freq - 1;
++		opp = dev_pm_opp_find_freq_floor(dev, &lower);
++		if (IS_ERR(opp))
++			return PTR_ERR(opp);
++		if (lower < 800000000 || lower >= *freq) {
++			dev_pm_opp_put(opp);
++			return -ERANGE;
++		}
++		*volt = dev_pm_opp_get_voltage(opp);
++		dev_pm_opp_put(opp);
++		dev_warn_ratelimited(dev,
++				     "clock readback %lu Hz after %lu Hz request, trying %lu Hz\n",
++				     actual, *freq, lower);
++		*freq = lower;
++	}
++}
++
+ static int npu_devfreq_target(struct device *dev, unsigned long *freq,
+ 			      u32 flags)
+ {
+@@ -80,7 +124,7 @@
+ 		return 0;
+ 
+ 	mutex_lock(&rknpu_dev->devfreq_lock);
+-	ret = dev_pm_opp_set_rate(dev, *freq);
++	ret = r76s_npu_apply_opp(dev, rknpu_dev->clks[0].clk, freq, &opp_volt);
+ 	if (!ret) {
+ 		rknpu_dev->current_freq = *freq;
+ 		if (rknpu_dev->devfreq)

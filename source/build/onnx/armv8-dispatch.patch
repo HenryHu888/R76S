@@ -1,0 +1,196 @@
+Description: Defer MLAS half-precision vector constants until FP16 dispatch
+ A Cortex-A53 or Cortex-A72 can convert between float and half in NEON
+ but has no half-precision SIMD arithmetic. GCC may issue FMOV Vd.4H in
+ the dynamic loader if a +fp16 translation unit contains non-constexpr
+ file-scope broadcasts. Return each vector table directly from its inline
+ getter. The only callers run after MlasFp16AccelerationSupported().
+ Build the always-dispatched cast code for the Armv8-A baseline.
+Author: R76S local builds
+Forwarded: no
+Last-Update: 2026-12-27
+
+--- a/onnxruntime/core/mlas/lib/softmax_kernel_neon_fp16.cpp
++++ b/onnxruntime/core/mlas/lib/softmax_kernel_neon_fp16.cpp
+@@ -64,46 +64,8 @@
+     0x3C00, // 15
+ };
+ 
+-const MlasExpConstants<float16x8_t> ExpConstantsFp16x8 = {
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.LowerRange),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.UpperRange),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.LowerRangeSumExp),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.UpperRangeSumExp),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.RoundingBias),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.Log2Reciprocal),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.Log2High),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.Log2Mid),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.Log2Low),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.poly_0),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.poly_1),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.poly_2),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.poly_3),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.poly_4),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.poly_56),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.MinimumExponent),
+-    MlasBroadcastFloat16x8(ExpConstantsFp16.MaximumExponent),
+-};
+-
+-const MlasExpConstants<float16x4_t> ExpConstantsFp16x4 = {
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.LowerRange),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.UpperRange),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.LowerRangeSumExp),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.UpperRangeSumExp),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.RoundingBias),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.Log2Reciprocal),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.Log2High),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.Log2Mid),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.Log2Low),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.poly_0),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.poly_1),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.poly_2),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.poly_3),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.poly_4),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.poly_56),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.MinimumExponent),
+-    MlasBroadcastFloat16x4(ExpConstantsFp16.MaximumExponent),
+-};
+-
++// Keep vector construction behind the runtime FP16 dispatch. This
++// translation unit is built with +fp16, even on baseline Armv8-A.
+ template <typename T>
+ MLAS_FORCEINLINE
+ MlasExpConstants<T> Get_Exp_Constants();
+@@ -111,13 +73,49 @@
+ template <>
+ MLAS_FORCEINLINE
+ MlasExpConstants<float16x8_t> Get_Exp_Constants<float16x8_t>() {
+-    return ExpConstantsFp16x8;
++    return {
++        MlasBroadcastFloat16x8(ExpConstantsFp16.LowerRange),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.UpperRange),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.LowerRangeSumExp),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.UpperRangeSumExp),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.RoundingBias),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.Log2Reciprocal),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.Log2High),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.Log2Mid),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.Log2Low),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.poly_0),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.poly_1),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.poly_2),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.poly_3),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.poly_4),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.poly_56),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.MinimumExponent),
++        MlasBroadcastFloat16x8(ExpConstantsFp16.MaximumExponent),
++    };
+ }
+ 
+ template <>
+ MLAS_FORCEINLINE
+ MlasExpConstants<float16x4_t> Get_Exp_Constants<float16x4_t>() {
+-    return ExpConstantsFp16x4;
++    return {
++        MlasBroadcastFloat16x4(ExpConstantsFp16.LowerRange),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.UpperRange),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.LowerRangeSumExp),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.UpperRangeSumExp),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.RoundingBias),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.Log2Reciprocal),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.Log2High),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.Log2Mid),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.Log2Low),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.poly_0),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.poly_1),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.poly_2),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.poly_3),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.poly_4),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.poly_56),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.MinimumExponent),
++        MlasBroadcastFloat16x4(ExpConstantsFp16.MaximumExponent),
++    };
+ }
+ 
+ // Range reduction + polynomial approximation. Refer algorithm details to MlasComputeExpVector.
+@@ -432,32 +430,6 @@
+     0x1d03,
+ };
+ 
+-const MlasTanhConstants<float16x8_t> TanhConstantsFp16x8 = {
+-    MlasBroadcastFloat16x8(TanhConstantsFp16.LowerRange),
+-    MlasBroadcastFloat16x8(TanhConstantsFp16.UpperRange),
+-    MlasBroadcastFloat16x8(TanhConstantsFp16.alpha_7),
+-    MlasBroadcastFloat16x8(TanhConstantsFp16.alpha_5),
+-    MlasBroadcastFloat16x8(TanhConstantsFp16.alpha_3),
+-    MlasBroadcastFloat16x8(TanhConstantsFp16.alpha_1),
+-    MlasBroadcastFloat16x8(TanhConstantsFp16.beta_6),
+-    MlasBroadcastFloat16x8(TanhConstantsFp16.beta_4),
+-    MlasBroadcastFloat16x8(TanhConstantsFp16.beta_2),
+-    MlasBroadcastFloat16x8(TanhConstantsFp16.beta_0),
+-};
+-
+-const MlasTanhConstants<float16x4_t> TanhConstantsFp16x4 = {
+-    MlasBroadcastFloat16x4(TanhConstantsFp16.LowerRange),
+-    MlasBroadcastFloat16x4(TanhConstantsFp16.UpperRange),
+-    MlasBroadcastFloat16x4(TanhConstantsFp16.alpha_7),
+-    MlasBroadcastFloat16x4(TanhConstantsFp16.alpha_5),
+-    MlasBroadcastFloat16x4(TanhConstantsFp16.alpha_3),
+-    MlasBroadcastFloat16x4(TanhConstantsFp16.alpha_1),
+-    MlasBroadcastFloat16x4(TanhConstantsFp16.beta_6),
+-    MlasBroadcastFloat16x4(TanhConstantsFp16.beta_4),
+-    MlasBroadcastFloat16x4(TanhConstantsFp16.beta_2),
+-    MlasBroadcastFloat16x4(TanhConstantsFp16.beta_0),
+-};
+-
+ template <typename T>
+ MLAS_FORCEINLINE
+ MlasTanhConstants<T> Get_Tanh_Constants();
+@@ -465,13 +437,35 @@
+ template <>
+ MLAS_FORCEINLINE
+ MlasTanhConstants<float16x8_t> Get_Tanh_Constants<float16x8_t>() {
+-    return TanhConstantsFp16x8;
++    return {
++        MlasBroadcastFloat16x8(TanhConstantsFp16.LowerRange),
++        MlasBroadcastFloat16x8(TanhConstantsFp16.UpperRange),
++        MlasBroadcastFloat16x8(TanhConstantsFp16.alpha_7),
++        MlasBroadcastFloat16x8(TanhConstantsFp16.alpha_5),
++        MlasBroadcastFloat16x8(TanhConstantsFp16.alpha_3),
++        MlasBroadcastFloat16x8(TanhConstantsFp16.alpha_1),
++        MlasBroadcastFloat16x8(TanhConstantsFp16.beta_6),
++        MlasBroadcastFloat16x8(TanhConstantsFp16.beta_4),
++        MlasBroadcastFloat16x8(TanhConstantsFp16.beta_2),
++        MlasBroadcastFloat16x8(TanhConstantsFp16.beta_0),
++    };
+ }
+ 
+ template <>
+ MLAS_FORCEINLINE
+ MlasTanhConstants<float16x4_t> Get_Tanh_Constants<float16x4_t>() {
+-    return TanhConstantsFp16x4;
++    return {
++        MlasBroadcastFloat16x4(TanhConstantsFp16.LowerRange),
++        MlasBroadcastFloat16x4(TanhConstantsFp16.UpperRange),
++        MlasBroadcastFloat16x4(TanhConstantsFp16.alpha_7),
++        MlasBroadcastFloat16x4(TanhConstantsFp16.alpha_5),
++        MlasBroadcastFloat16x4(TanhConstantsFp16.alpha_3),
++        MlasBroadcastFloat16x4(TanhConstantsFp16.alpha_1),
++        MlasBroadcastFloat16x4(TanhConstantsFp16.beta_6),
++        MlasBroadcastFloat16x4(TanhConstantsFp16.beta_4),
++        MlasBroadcastFloat16x4(TanhConstantsFp16.beta_2),
++        MlasBroadcastFloat16x4(TanhConstantsFp16.beta_0),
++    };
+ }
+ 
+ // TODO(fajin): optimize polynomial coefficients
+--- a/cmake/onnxruntime_mlas.cmake
++++ b/cmake/onnxruntime_mlas.cmake
+@@ -418,7 +418,7 @@
+           set_source_files_properties(${MLAS_SRC_DIR}/dwconv.cpp PROPERTIES COMPILE_FLAGS " -march=armv8.2-a+fp16 ")
+           set_source_files_properties(${MLAS_SRC_DIR}/pooling_fp16.cpp PROPERTIES COMPILE_FLAGS " -march=armv8.2-a+fp16 ")
+           set_source_files_properties(${MLAS_SRC_DIR}/sbgemm_kernel_neon.cpp PROPERTIES COMPILE_FLAGS " -march=armv8.2-a+bf16 ")
+-          set_source_files_properties(${MLAS_SRC_DIR}/cast_kernel_neon.cpp PROPERTIES COMPILE_FLAGS " -march=armv8.2-a+fp16 ")
++          set_source_files_properties(${MLAS_SRC_DIR}/cast_kernel_neon.cpp PROPERTIES COMPILE_FLAGS " -march=armv8-a ")
+           set_source_files_properties(${MLAS_SRC_DIR}/hqnbitgemm_kernel_neon_fp16.cpp PROPERTIES COMPILE_FLAGS " -march=armv8.2-a+fp16 ")
+           set_source_files_properties(${MLAS_SRC_DIR}/rotary_embedding_kernel_neon_fp16.cpp PROPERTIES COMPILE_FLAGS " -march=armv8.2-a+fp16 ")
+           set_source_files_properties(${MLAS_SRC_DIR}/halfgemm_kernel_neon_fp16.cpp PROPERTIES COMPILE_FLAGS " -march=armv8.2-a+fp16 ")

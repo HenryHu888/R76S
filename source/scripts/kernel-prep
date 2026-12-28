@@ -1,0 +1,67 @@
+#!/bin/bash
+set -euo pipefail
+cd /build/src
+if [[ $1 == lts ]]; then
+    cd lts-final
+    cool=/repo/work/src/cool-rockchip
+    if [[ ! -f .r76s-patched ]]; then
+        for f in ../media/patches/forward-port-rk3588/*.patch; do
+            echo "== $f"
+            git apply --exclude='arch/arm64/boot/dts/*' --exclude='Documentation/*' --allow-empty --whitespace=nowarn "$f"
+        done
+        for f in "$cool"/patches-6.18/{107,302,303,70[1-6],851,852,860,861,87[0-2],900,994,995}-*.patch; do
+            echo "== $f"
+            patch -p1 --batch -N --fuzz=0 --no-backup-if-mismatch < "$f"
+        done
+        k=/repo/work/src/rk3576-extra
+        for f in "$k"/rk3576/kernel/{101,102,103,114}-*.patch "$k"/media-accel/kernel/{082,086}-*.patch; do
+            echo "== $f"
+            git apply --whitespace=nowarn "$f"
+        done
+        touch .r76s-patched
+    fi
+    /repo/scripts/pm-reset
+    /repo/scripts/npu-iommu
+    /repo/scripts/vdec-fixes
+    for f in arch/arm64/include/asm/system_info.h include/linux/rockchip/cpu.h drivers/soc/rockchip/cpuinfo.c; do
+        install -Dm644 "$cool/files/$f" "$f"
+    done
+    # Only enable the 3576 variant in the MPP donor. All unrelated mainline
+    # drivers continue to use their standard architecture feature tests.
+    grep -q 'CONFIG_CPU_RK3576' drivers/video/rockchip/mpp/Makefile || \
+      echo 'ccflags-y += -DCONFIG_CPU_RK3576' >>drivers/video/rockchip/mpp/Makefile
+    grep -q 'hack/mpp_hack_rk3576.o' drivers/video/rockchip/mpp/Makefile || \
+      echo 'rk_vcodec-$(CONFIG_ROCKCHIP_MPP_RKVDEC2) += hack/mpp_hack_rk3576.o' >>drivers/video/rockchip/mpp/Makefile
+    python3 /repo/scripts/mpp-extra.py
+    python3 /repo/scripts/rk-dt.py
+    base=linux-rockchip64-oldlts
+else
+    cd linux-bsp
+    /repo/scripts/bsp-opp
+    /repo/scripts/bsp-cru
+    /repo/scripts/bsp-uart
+    /repo/scripts/bsp-ceph
+    # The source archive has no .git. Report its real pinned revision.
+    sed -i '/^MPP_GIT_REVISION := .*\\$/,/missing VCS info/c\MPP_GIT_REVISION := armbian-rk3576-5997adef4f9e' drivers/video/rockchip/mpp/Makefile
+    base=linux-rk35xx-vendor-next
+fi
+/repo/scripts/pcie-msi "$1"
+/repo/scripts/dw-trial "$1"
+/repo/scripts/big-first "$1"
+/repo/scripts/sdio-voltage "$1"
+/repo/scripts/rtw88 "$1"
+/repo/scripts/hdmi "$1"
+/repo/scripts/dfi "$1"
+/repo/scripts/cci "$1"
+# bsp-npu stages the original bsp-pins checks after the CCI correction.
+if [[ $1 == bsp ]]; then /repo/scripts/bsp-npu; fi
+export ARCH=arm64
+scripts/kconfig/merge_config.sh -m /repo/work/downloads/"$base".config /repo/config/common.kconfig /repo/config/"$1".kconfig
+make olddefconfig
+make -j4 rockchip/rk3576-nanopi-r76s.dtb
+if [[ $1 == lts ]]; then
+    make -j4 rockchip/rk3576-nanopi-r76s-open.dtb rockchip/rk3576-nanopi-r76s-stock.dtb
+fi
+/repo/scripts/header-dt "$1"
+make -s kernelrelease
+grep -E '^CONFIG_(LOCALVERSION|NR_CPUS|PREEMPT_DYNAMIC|HZ|CPU_FREQ_DEFAULT_GOV|ARCH_ROCKCHIP|MMC_DW|ROCKCHIP_RKNPU|ROCKCHIP_MPP_SERVICE|KVM|ROCKCHIP_CPUINFO|ARM_ROCKCHIP|DRM_PANFROST|DRM_ACCEL_ROCKET|DRM_ROCKCHIP|RTW88_8822CS|VIDEO_ROCKCHIP_VDEC|SND_SOC_ROCKCHIP_SAI|VIRTIO_BLK|EXT4_FS|VHOST_NET|USER_NS|CMA_SIZE|LSM|SECURITY_APPARMOR|R8169|ARM64_PA_BITS|ARM64_VA_BITS|MODULE_COMPRESS)' .config

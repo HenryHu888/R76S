@@ -1,0 +1,20 @@
+--- a/drivers/iommu/rockchip-iommu.c
++++ b/drivers/iommu/rockchip-iommu.c
+@@ -1567,7 +1567,16 @@
+ {
+ 	struct rk_iommu *iommu = rk_iommu_from_dev_checked(dev);
+ 
+-	return iommu && iommu->domains && smp_load_acquire(&iommu->npu_quiescent);
++	if (!iommu || !iommu->domains || !smp_load_acquire(&iommu->npu_quiescent))
++		return false;
++
++	/*
++	 * Runtime PM drops device-link suppliers asynchronously. Keep the
++	 * NPU's own domain references until both virtual MMU consumers
++	 * have completed suspend, avoiding two final puts in parallel.
++	 */
++	return READ_ONCE(iommu->domains->pd_devs[0]->power.runtime_status) == RPM_SUSPENDED &&
++	       READ_ONCE(iommu->domains->pd_devs[1]->power.runtime_status) == RPM_SUSPENDED;
+ }
+ EXPORT_SYMBOL_GPL(rockchip_iommu_npu_quiescent);
+ 

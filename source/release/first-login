@@ -1,0 +1,162 @@
+#!/usr/bin/python3 -IB
+"""Claim a freshly installed R76S once, before SSH/PVE or the local getty."""
+import fcntl
+import getpass
+import os
+from pathlib import Path
+import runpy
+import select
+import subprocess
+import sys
+import warnings
+
+MARKER = Path("/etc/r76s/unenrolled")
+KEY = Path("/etc/ssh/r76s-root.pub")
+SLOT = Path("/boot/firmware/R76S.CFG")
+SETUP = runpy.run_path(str(Path(__file__).resolve().with_name("r76s-setup.py")))
+
+
+def password_status():
+    rows = [r.split(":")[1] for r in Path("/etc/shadow").read_bytes().decode().splitlines()
+            if r.startswith("root:")]
+    if len(rows) != 1 or not rows[0]:
+        raise ValueError("Unexpected account state")
+    return rows[0]
+
+
+def sync_file(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def clear_slot():
+    if SLOT.exists():
+        try:
+            old = SETUP["read_slot"](SLOT)
+            if old != SETUP["blank"]():
+                SETUP["replace"](SLOT, old, SETUP["blank"]())
+        except (ValueError, OSError):
+            print("Login set. Clear any remaining setup data on the FAT volume locally.",
+                  file=sys.stderr)
+
+
+def write_key(value):
+    line = b"ssh-ed25519 " + value.encode("ascii") + b"\n"
+    subprocess.run(["/usr/bin/ssh-keygen", "-lf", "-"], input=line,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    tmp = KEY.with_name(".r76s-root.new")
+    tmp.unlink(missing_ok=True)
+    try:
+        with tmp.open("xb") as out:
+            out.write(line)
+            out.flush()
+            os.fsync(out.fileno())
+        os.link(tmp, KEY)
+    finally:
+        tmp.unlink(missing_ok=True)
+    sync_file(KEY.parent)
+
+
+def commit(mode, value):
+    """Only the first completed request may claim the factory account."""
+    with open("/run/r76s-first-login.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not MARKER.exists():
+            return False
+        claimed = True
+        if password_status() != "!" or KEY.exists():
+            # A prior boot may have lost power between the account write and marker removal.
+            # Never overwrite an already configured account.
+            claimed = False
+            if KEY.exists():
+                sync_file(KEY)
+            sync_file(Path("/etc/shadow"))
+        elif mode == "ssh-ed25519":
+            write_key(value)
+        elif mode in ("password", "console"):
+            cmd = ["/usr/sbin/chpasswd"]
+            if mode == "password":
+                cmd.append("-e")
+            subprocess.run(cmd, input=b"root:" + value.encode("ascii") + b"\n",
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            current = password_status()
+            if not current.startswith("$") or (mode == "password" and current != value):
+                raise ValueError("Password was not set")
+            sync_file(Path("/etc/shadow"))
+            sync_file(Path("/etc"))
+        else:
+            raise ValueError("No enrollment method")
+        MARKER.unlink()
+        sync_file(MARKER.parent)
+        clear_slot()
+        print("R76S setup complete. Sign in as root. PVE uses Linux PAM.", flush=True)
+        return claimed
+
+
+def seed():
+    if KEY.exists() or password_status() != "!":
+        commit("resume", "")
+        return
+    if not SLOT.exists():
+        print("No R76S setup file. Use the local keyboard or serial console.")
+        return
+    mode, value = SETUP["validate"](SETUP["read_slot"](SLOT))
+    if mode == "none":
+        print("Waiting for an owner on the local R76S console.")
+        return
+    commit(mode, value)
+
+
+def console():
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ValueError("A local terminal is required")
+    if os.ttyname(0) not in ("/dev/tty1", "/dev/ttyS0"):
+        raise ValueError("Use the local console")
+    if KEY.exists() or password_status() != "!":
+        commit("resume", "")
+        return
+    print("\nR76S first boot | no default password. Press ENTER to set a root password.",
+          flush=True)
+    # Only wait before a normal login while the device is still unclaimed.
+    while MARKER.exists():
+        if not select.select([sys.stdin], [], [], 1)[0]:
+            continue
+        if not sys.stdin.readline():
+            return
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            value = getpass.getpass("New root password (12-128 printable ASCII characters): ")
+            if not (12 <= len(value) <= 128 and value.isascii() and value.isprintable()
+                    and value == value.strip() and ":" not in value):
+                print("Use 12-128 printable ASCII characters, no colon or edge spaces. Press ENTER.")
+                continue
+            if value != getpass.getpass("Repeat password: "):
+                print("Passwords do not match. Press ENTER to retry.", flush=True)
+                continue
+        if MARKER.exists():
+            commit("console", value)
+        return
+
+
+def main():
+    if os.geteuid() != 0 or sys.argv[1:] not in (["seed"], ["console"]):
+        raise SystemExit("Use the installed enrollment unit")
+    os.umask(0o077)
+    if not MARKER.exists():
+        return
+    if Path("/etc/r76s/public-release").read_text().strip() != "R13-RC7.1":
+        raise ValueError("Unexpected public release")
+    if sys.argv[1] == "seed":
+        seed()
+    else:
+        console()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, EOFError, subprocess.SubprocessError, getpass.GetPassWarning):
+        sys.exit("Enrollment incomplete. Use the local console. No credential was logged.")

@@ -1,0 +1,43 @@
+#!/bin/bash
+# Install an ordinary upgradeable Debian revision only in an offline image.
+set -euo pipefail
+root=${1:?offline image root}
+[[ $(realpath -e "$root") == "$root" && $root == /build/* && $root != /build/rootfs/* && -f $root/etc/debian_version ]]
+stage=/build/r13-onnx/stage
+version=1.21.0+dfsg-1+0r76s1
+(cd "$stage"; sha256sum -c --strict SHA256SUMS)
+(cd /repo; sha256sum -c --strict "$stage/INPUTS.sha256")
+arch=/usr/lib/aarch64-linux-gnu
+lib=$arch/libonnxruntime.so.1.21
+plugin=$arch/gstreamer-1.0/libgstonnx.so
+test -f "$root$plugin"
+# shellcheck disable=SC2016
+old=$(chroot "$root" dpkg-query -W -f='${Version}' libonnxruntime1.21)
+if [[ $old != 1.21.0+dfsg-1 ]]; then
+    echo "Review the ONNX Runtime backport for the updated base ($old)." >&2
+    exit 1
+fi
+echo "5b77fe70c7c4bc545e88ee4c493266f7f275c24df1a8dc92e7f56339840d8e01  $root$lib" | sha256sum -c --strict
+packages=(libonnxruntime1.21)
+for pkg in libonnxruntime-dev python3-onnxruntime; do
+    # shellcheck disable=SC2016
+    state=$(chroot "$root" dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null || :)
+    if [[ $state == installed ]]; then packages+=("$pkg"); fi
+done
+tmp=$(mktemp -d "$root/tmp/r76s-ort.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+debs=()
+for pkg in "${packages[@]}"; do
+    deb=${pkg}_${version}_arm64.deb
+    install -m644 "$stage/$deb" "$tmp/"
+    debs+=("/tmp/${tmp##*/}/$deb")
+done
+chroot "$root" dpkg --install "${debs[@]}"
+verify=$(chroot "$root" dpkg --verify "${packages[@]}")
+test -z "$verify"
+install -Dm755 "$stage/r76s-onnx-check" "$root/usr/local/sbin/r76s-onnx-check"
+install -Dm644 "$stage/r76s-rgb.onnx" "$root/usr/share/r76s/samples/r76s-rgb.onnx"
+doc=$root/usr/share/doc/r76s/onnx
+install -d "$doc"
+install -m644 /repo/build/onnx/{armv8-dispatch.patch,system-schemas.patch,check.c,model.py,sources.lock} "$doc/"
+echo "PASS ORT $version staged without replacing the GStreamer plugin"

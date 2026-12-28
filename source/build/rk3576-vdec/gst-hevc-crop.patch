@@ -1,0 +1,87 @@
+--- a/sys/v4l2codecs/gstv4l2codech265dec.c
++++ b/sys/v4l2codecs/gstv4l2codech265dec.c
+@@ -413,8 +413,10 @@
+ 
+   /* If the peer has ANY caps only advertise system memory caps */
+   peer_caps = gst_pad_peer_query_caps (decoder->srcpad, NULL);
+-  static_filter =
+-      gst_caps_is_any (peer_caps) ? &static_src_caps_no_drm : &static_src_caps;
++  /* A non-zero crop origin needs a real pixel copy. Do not allocate a
++   * SystemMemory frame under DMA_DRM caps in that case. */
++  static_filter = gst_caps_is_any (peer_caps) || self->need_crop ?
++      &static_src_caps_no_drm : &static_src_caps;
+   gst_caps_unref (peer_caps);
+ 
+   filter = gst_v4l2_decoder_enum_src_formats (self->decoder, static_filter);
+@@ -940,6 +942,9 @@
+     negotiation_needed = TRUE;
+   }
+ 
++  if (self->need_crop != (sps->conformance_window_flag &&
++          (sps->crop_rect_x != 0 || sps->crop_rect_y != 0)))
++    negotiation_needed = TRUE;
+   self->need_crop = FALSE;
+   if (sps->conformance_window_flag) {
+     crop_width = sps->crop_rect_width;
+@@ -949,10 +954,9 @@
+     self->crop_rect_x = sps->crop_rect_x;
+     self->crop_rect_y = sps->crop_rect_y;
+ 
+-    /* conformance_window_flag could be set but with zeroed
+-     * parameters so check if we really need to crop */
+-    self->need_crop |= self->crop_rect_width != sps->width;
+-    self->need_crop |= self->crop_rect_height != sps->height;
++    /* Right/bottom padding is already expressed by display caps with the
++     * driver's plane offsets and strides. Only a shifted origin requires
++     * a converter. A sink lacking GstVideoMeta is handled below. */
+     self->need_crop |= self->crop_rect_x != 0;
+     self->need_crop |= self->crop_rect_y != 0;
+   }
+@@ -993,7 +997,8 @@
+     }
+   }
+ 
+-  /* Check if we can zero-copy buffers */
++  /* Recompute on every new sequence, including padded to aligned. */
++  self->copy_frames = self->need_crop;
+   if (!self->has_videometa) {
+     GstVideoInfo ref_vinfo;
+     gint i;
+@@ -1011,8 +1016,6 @@
+         break;
+       }
+     }
+-  } else {
+-    self->copy_frames = self->need_crop;
+   }
+ 
+   return GST_FLOW_OK;
+@@ -1219,7 +1222,7 @@
+     goto fail;
+ 
+   if (!gst_video_frame_map (&dest_frame, &dest_vinfo, buffer, GST_MAP_WRITE)) {
+-    gst_video_frame_unmap (&dest_frame);
++    gst_video_frame_unmap (&src_frame);
+     goto fail;
+   }
+ 
+@@ -1252,6 +1255,7 @@
+   return TRUE;
+ 
+ fail:
++  gst_clear_buffer (&buffer);
+   GST_ERROR_OBJECT (self, "Failed copy output buffer.");
+   return FALSE;
+ }
+@@ -1300,8 +1304,9 @@
+   gst_h265_picture_set_user_data (picture,
+       gst_buffer_ref (frame->output_buffer), (GDestroyNotify) gst_buffer_unref);
+ 
+-  if (self->copy_frames)
+-    gst_v4l2_codec_h265_dec_copy_output_buffer (self, frame);
++  if (self->copy_frames &&
++      !gst_v4l2_codec_h265_dec_copy_output_buffer (self, frame))
++    goto error;
+ 
+   gst_h265_picture_unref (picture);
+ 

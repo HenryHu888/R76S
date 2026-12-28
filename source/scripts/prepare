@@ -1,0 +1,33 @@
+#!/bin/bash
+# Extract the three kernel source trees without touching already prepared trees.
+set -euo pipefail
+[[ $(uname -m) == aarch64 ]]
+cd /build
+install -d logs src images tests stage rootfs
+export LC_ALL=C
+cd /repo/work/downloads
+awk '{print $1"  "$2}' /repo/config/sources.lock | sha256sum --check --strict
+unpack() {
+    local archive=$1 dir=/build/src/$2 check=$3 subdir=${4:-}
+    if [[ -d $dir ]]; then
+        [[ -e $dir/$check ]] || { echo "Incomplete source tree $dir (missing $check)" >&2; exit 1; }
+        return
+    fi
+    local tmp
+    tmp=$(mktemp -d "/build/src/.extract-$2.XXXXXXXX")
+    echo "Preparing $archive in $dir"
+    tar xf "$archive" --no-same-owner --strip-components=1 -C "$tmp"
+    [[ -e $tmp/$subdir/$check ]] || { echo "$archive is missing $subdir/$check" >&2; exit 1; }
+    if [[ -n $subdir ]]; then
+        mv "$tmp/$subdir" "$dir"
+        rm -rf -- "$tmp"
+    else
+        mv "$tmp" "$dir"
+    fi
+}
+unpack linux-bsp.tar.gz linux-bsp arch/arm64/boot/dts/rockchip/rk3576-nanopi-r76s.dts
+unpack linux-6.18.71.tar.xz lts-final arch/arm64/boot/dts/rockchip/rk3576.dtsi
+unpack rk-media.tar.gz media patches/forward-port-rk3588 kernel-drivers
+test "$(find /build/src/media/patches/forward-port-rk3588/ -maxdepth 1 -name '*.patch' | wc -l)" == 109
+[[ $(make -s -C /build/src/lts-final kernelversion) == 6.18.71 ]]
+[[ $(make -s -C /build/src/linux-bsp kernelversion) == 6.12.81 ]]

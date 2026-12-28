@@ -1,0 +1,28 @@
+#!/bin/bash
+# The legacy node device driver in 11.3.0 holds its event lock across
+# virThreadJoin(). Select the Debian backport with upstream's shutdown fix.
+set -euo pipefail
+[[ -s /build/rootfs/debian/etc/apt/sources.list.d/backports.sources ]]
+/repo/scripts/in-root debian /bin/bash -se <<'ROOT'
+set -euo pipefail
+apt-get update -o APT::Update::Error-Mode=any
+apt-get -y --no-install-recommends --no-remove install \
+    libvirt-daemon-system/trixie-backports libvirt-clients/trixie-backports
+version=$(dpkg-query -W -f='${Version}' libvirt-daemon-driver-nodedev)
+dpkg --compare-versions "$version" ge 12.9.0-1~bpo13+1
+dpkg-query -W -f='${Package}\t${Version}\t${db:Status-Status}\n' 'libvirt*' |
+    awk -v v="$version" '$3=="installed" && $1 ~ /^libvirt(0|[-])/ {
+        print $1, $2
+        if ($2!=v) exit 1
+        seen[$1]=1
+    } END { if (!seen["libvirt-daemon-system"] || !seen["libvirt0"] || !seen["libvirt-daemon-driver-qemu"] || !seen["libvirt-clients"]) exit 1 }'
+# Keep host virtualization opt-in. These services are started explicitly by
+# the user or tests. Do not create a third, default NAT bridge on boot.
+systemctl disable libvirtd.service libvirtd.socket libvirtd-ro.socket libvirtd-admin.socket \
+    virtlogd.socket virtlockd.socket
+rm -f /etc/libvirt/qemu/networks/autostart/default.xml
+apt-get check
+test -z "$(dpkg --audit)"
+apt-get clean
+echo "PASS Debian libvirt $version nodedev, QEMU, clients and daemon"
+ROOT

@@ -1,0 +1,16 @@
+#!/bin/bash
+# Debian's ifupdown2 may release dhclient after a first timeout. Leave one
+# client listening for a late cable on the original DHCP management bridge.
+set -eu
+[[ -d /sys/class/net/vmbr0/bridge ]] || exit 0
+grep -Eq '^\s*iface\s+vmbr0\s+inet\s+dhcp(\s|$)' /etc/network/interfaces || exit 0
+ip -o -4 addr show dev vmbr0 scope global |grep -q 'inet ' && exit 0
+pidfile=/run/dhclient.vmbr0.pid
+if [[ -s $pidfile ]]; then
+    pid=$(cat "$pidfile")
+    if [[ $pid =~ ^[0-9]+$ && -r /proc/$pid/comm ]] && [[ $(cat "/proc/$pid/comm") == dhclient ]]; then
+        exit 0
+    fi
+fi
+echo 'Starting the LAN DHCP client for delayed link recovery.'
+exec /sbin/dhclient -4 -nw -pf "$pidfile" -lf /var/lib/dhcp/dhclient.vmbr0.leases vmbr0

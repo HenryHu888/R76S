@@ -1,0 +1,15 @@
+[Unit]
+Description=Queue an accepted R76S profile only during orderly shutdown
+DefaultDependencies=no
+After=boot-firmware.mount run-lock.mount systemd-remount-fs.service
+Before=pve-guests.service networking.service shutdown.target
+Conflicts=shutdown.target
+ConditionKernelCommandLine=r76s.trial
+RefuseManualStop=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+ExecStop=/usr/local/sbin/r76s-profile --shutdown
+TimeoutStopSec=35s

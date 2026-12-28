@@ -1,0 +1,114 @@
+#!/usr/bin/python3
+"""Select one of the R76S 8-pin FPC pin sets on the next boot."""
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import tempfile
+
+ROOT=Path("/boot/firmware")
+MODES=("default","gpio","uart6","i2c4","spi3")
+BASE="rk3576-nanopi-r76s"
+FILES={"turbo":"lts/"+BASE,"open":"lts/"+BASE+"-open",
+       "stock":"lts/"+BASE+"-stock","bsp":"bsp/"+BASE}
+
+def require(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+def rewrite(text, root, mode):
+    label=None
+    selected={}
+    result=[]
+    for line in text.splitlines(keepends=True):
+        if line.strip().startswith("LABEL "):
+            label=line.strip()[6:]
+        if re.match(r"^\s*FDT\s+",line):
+            require(label in FILES and label not in selected, "unrecognized or duplicate menu item")
+            prefix=FILES[label]
+            match=re.fullmatch(r"(\s*FDT\s+)/"+re.escape(prefix)+r"(?:-header-(gpio|uart6|spi3|i2c4))?\.dtb(\s*)",line)
+            require(match, "unexpected DTB path in "+label)
+            selected[label]=match[2] or "default"
+            if mode:
+                require(mode in MODES, "bad header mode")
+                path=prefix+("" if mode=="default" else "-header-"+mode)+".dtb"
+                target=root/path
+                data=target.read_bytes()
+                require(len(data)>=40 and data[:4]==b"\xd0\x0d\xfe\xed"
+                        and 40<=int.from_bytes(data[4:8],"big")<=len(data), "invalid FDT "+path)
+                if mode!="default":
+                    require(b"r76s-header\0" in data and mode.encode()+b"\0" in data, "wrong DTB "+path)
+                line=match[1]+"/"+path+match[3]
+        result.append(line)
+    require(set(selected)==set(FILES),"missing menu items")
+    return selected, "".join(result)
+
+def save(path,data):
+    # Keep a recoverable menu on the same FAT file system.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        name=Path(tmp.name)
+        try:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            os.replace(name,path)
+            subprocess.run(["sync","-f",str(path.parent)],check=True)
+        finally:
+            name.unlink(missing_ok=True)
+
+def safe_to_change(lib,root,cmdline):
+    _,trial,_=lib["command_line"](cmdline)
+    require(not trial or lib["ACK"].is_file(),"confirm this trial before changing the header")
+    require((root/"R76S13.ID").read_bytes()==b"R76S-R13\n","not an R13 boot volume")
+    require(not lib["HOLD"].exists() and not lib["PREF"].exists() and lib["pending"](root) is None,
+            "run r76s-profile stock before changing the header")
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", nargs="?", choices=MODES)
+    args=parser.parse_args()
+    require(os.geteuid()==0 and os.path.ismount(ROOT),"root and mounted boot partition required")
+    path=ROOT/"extlinux/extlinux.conf"
+    with open("/run/lock/r76s-profile","a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        data=path.read_bytes()
+        text=data.decode("utf-8")
+        selected, updated=rewrite(text,ROOT,args.mode)
+        key=Path("/proc/device-tree/r76s-header")
+        compat=Path("/proc/device-tree/compatible").read_bytes()
+        if b"nanopi-r76s\0" in compat:
+            active=key.read_bytes().rstrip(b"\0").decode() if key.is_file() else (
+                "uart6" if "r76s.profile=bsp" in Path("/proc/cmdline").read_text() else "gpio")
+            print("Active FPC",active)
+        print("Configured",*(k+"="+v for k,v in selected.items()))
+        if not args.mode:
+            print("Use r76s-header {default,gpio,uart6,i2c4,spi3}. Default is GPIO for LTS and UART6 for BSP.")
+            return
+        if text==updated:
+            print("No changes needed.")
+            return
+        lib=runpy.run_path("/usr/local/sbin/r76s-profile")
+        safe_to_change(lib,ROOT,Path("/proc/cmdline").read_text())
+        uuid=Path("/etc/r76s/root-partuuid").read_text().strip()
+        _,_,running=lib["command_line"](Path("/proc/cmdline").read_text())
+        require(running=="PARTUUID="+uuid,"wrong running root")
+        lib["check_mounts"](uuid)
+        require(text.count("root=PARTUUID="+uuid+" ")==4,"wrong root identifier")
+        # Validate all four target DTBs against the installed inventory
+        # before replacing any part of the active menu.
+        for name in FILES:
+            lib["artefacts"](ROOT,name,uuid,Path("/etc/r76s/boot.sha256"),updated)
+        save(path.with_suffix(".conf.before-header"),data)
+        save(path,updated.encode())
+        require(path.read_bytes()==updated.encode(),"FPC menu readback failed, inspect the backup")
+        print("All four profiles set to",args.mode,"for next boot. Power down before connecting hardware.")
+
+if __name__=="__main__":
+    try:
+        main()
+    except (ValueError,OSError,subprocess.SubprocessError) as exc:
+        raise SystemExit(f"Stopped: {exc}")

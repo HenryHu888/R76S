@@ -1,0 +1,2499 @@
+--- a/src/rknpu_drv.c
++++ b/src/rknpu_drv.c
+@@ -10,6 +10,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/irqdomain.h>
+ #include <linux/iopoll.h>
++#include <linux/iommu.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+@@ -61,6 +62,12 @@
+ #define POWER_DOWN_FREQ 200000000
+ #define NPU_MMU_DISABLED_POLL_PERIOD_US 1000
+ #define NPU_MMU_DISABLED_POLL_TIMEOUT_US 20000
++/*
++ * Runtime PM idles suppliers asynchronously. Give the scheduled supplier
++ * work its own bounded grace period before restoring the active reference.
++ * The hardware command deadlines in the IOMMU driver are independent.
++ */
++#define RK3576_NPU_SUPPLIER_TIMEOUT_US 100000
+ 
+ static int bypass_irq_handler;
+ module_param(bypass_irq_handler, int, 0644);
+@@ -350,6 +357,18 @@
+ static int rknpu_power_on(struct rknpu_device *rknpu_dev);
+ static int rknpu_power_off(struct rknpu_device *rknpu_dev);
+ 
++/* Caller holds power_lock and has just tried to drop the last reference.
++ * A zero user delay must not turn a failed put into unbounded recursion.
++ */
++static void rknpu_retry_power_off(struct rknpu_device *rknpu_dev)
++{
++	unsigned long delay = READ_ONCE(rknpu_dev->power_put_delay);
++
++	atomic_inc(&rknpu_dev->power_refcount);
++	queue_delayed_work(rknpu_dev->power_off_wq, &rknpu_dev->power_off_work,
++			   msecs_to_jiffies(delay ? delay : 100));
++}
++
+ static void rknpu_power_off_delay_work(struct work_struct *power_off_work)
+ {
+ 	int ret = 0;
+@@ -360,12 +379,9 @@
+ 	if (atomic_dec_if_positive(&rknpu_dev->power_refcount) == 0) {
+ 		ret = rknpu_power_off(rknpu_dev);
+ 		if (ret)
+-			atomic_inc(&rknpu_dev->power_refcount);
++			rknpu_retry_power_off(rknpu_dev);
+ 	}
+ 	mutex_unlock(&rknpu_dev->power_lock);
+-
+-	if (ret)
+-		rknpu_power_put_delay(rknpu_dev);
+ }
+ 
+ int rknpu_power_get(struct rknpu_device *rknpu_dev)
+@@ -377,6 +393,13 @@
+ 		ret = rknpu_power_on(rknpu_dev);
+ 		if (ret)
+ 			atomic_dec(&rknpu_dev->power_refcount);
++#ifndef FPGA_PLATFORM
++	} else if (rknpu_dev->config == &rk3576_rknpu_config &&
++		   !rockchip_iommu_is_enabled(rknpu_dev->dev)) {
++		/* A pending power-off retry may hold an unusable mapping. */
++		atomic_dec(&rknpu_dev->power_refcount);
++		ret = -EIO;
++#endif
+ 	}
+ 	mutex_unlock(&rknpu_dev->power_lock);
+ 
+@@ -391,31 +414,36 @@
+ 	if (atomic_dec_if_positive(&rknpu_dev->power_refcount) == 0) {
+ 		ret = rknpu_power_off(rknpu_dev);
+ 		if (ret)
+-			atomic_inc(&rknpu_dev->power_refcount);
++			rknpu_retry_power_off(rknpu_dev);
+ 	}
+ 	mutex_unlock(&rknpu_dev->power_lock);
+ 
+-	if (ret)
+-		rknpu_power_put_delay(rknpu_dev);
+-
+ 	return ret;
+ }
+ 
+-int rknpu_power_put_delay(struct rknpu_device *rknpu_dev)
+-{
+-	if (rknpu_dev->power_put_delay == 0)
+-		return rknpu_power_put(rknpu_dev);
+-
++static int rknpu_queue_power_put(struct rknpu_device *rknpu_dev,
++				 unsigned long delay)
++{
+ 	mutex_lock(&rknpu_dev->power_lock);
+ 	if (atomic_read(&rknpu_dev->power_refcount) == 1)
+ 		queue_delayed_work(
+ 			rknpu_dev->power_off_wq, &rknpu_dev->power_off_work,
+-			msecs_to_jiffies(rknpu_dev->power_put_delay));
++			msecs_to_jiffies(delay));
+ 	else
+ 		atomic_dec_if_positive(&rknpu_dev->power_refcount);
+ 	mutex_unlock(&rknpu_dev->power_lock);
+ 
+ 	return 0;
++}
++
++int rknpu_power_put_delay(struct rknpu_device *rknpu_dev)
++{
++	unsigned long delay = READ_ONCE(rknpu_dev->power_put_delay);
++
++	if (delay == 0)
++		return rknpu_power_put(rknpu_dev);
++
++	return rknpu_queue_power_put(rknpu_dev, delay);
+ }
+ 
+ static int rknpu_action(struct rknpu_device *rknpu_dev,
+@@ -696,26 +724,81 @@
+ };
+ #endif
+ 
++/* The RKNN SDK requests power at context creation and releases it at
++ * destruction. A hold belongs to the open DRM file description, including
++ * duplicate fds, and dies on last close even on an abnormal userspace exit.
++ */
++struct rknpu_drm_client {
++	struct mutex lock;
++	bool powered;
++};
++
++static int rknpu_drm_open(struct drm_device *dev, struct drm_file *file)
++{
++	struct rknpu_drm_client *client;
++
++	client = kzalloc(sizeof(*client), GFP_KERNEL);
++	if (!client)
++		return -ENOMEM;
++	mutex_init(&client->lock);
++	file->driver_priv = client;
++	return 0;
++}
++
++static void rknpu_drm_postclose(struct drm_device *dev, struct drm_file *file)
++{
++	struct rknpu_drm_client *client = file->driver_priv;
++	int idx;
++
++	if (client && client->powered && drm_dev_enter(dev, &idx)) {
++		rknpu_power_put_delay(dev->dev_private);
++		drm_dev_exit(idx);
++	}
++	kfree(client);
++}
++
+ static int rknpu_action_ioctl(struct drm_device *dev, void *data,
+ 			      struct drm_file *file_priv)
+ {
+-	struct rknpu_device *rknpu_dev = dev_get_drvdata(dev->dev);
+-
+-	return rknpu_action(rknpu_dev, (struct rknpu_action *)data);
+-}
+-
+-#define RKNPU_IOCTL(func)                                                   \
+-	static int __##func(struct drm_device *dev, void *data,             \
+-			    struct drm_file *file_priv)                     \
+-	{                                                                   \
+-		struct rknpu_device *rknpu_dev = dev_get_drvdata(dev->dev); \
+-		int ret = -EINVAL;                                          \
+-		ret = rknpu_power_get(rknpu_dev);                           \
+-		if (ret)                                                    \
+-			return ret;                                         \
+-		ret = func(dev, data, file_priv);                           \
+-		rknpu_power_put_delay(rknpu_dev);                           \
+-		return ret;                                                 \
++	struct rknpu_device *npu = dev->dev_private;
++	struct rknpu_drm_client *client = file_priv->driver_priv;
++	struct rknpu_action *action = data;
++	bool on = action->flags == RKNPU_POWER_ON;
++	int ret = 0;
++
++	if (!on && action->flags != RKNPU_POWER_OFF)
++		return rknpu_action(npu, action);
++	/* The ioctl wrapper holds its own transient reference. A matching
++	 * OFF drops only the extra reference obtained for this file.
++	 */
++	mutex_lock(&client->lock);
++	if (client->powered != on) {
++		ret = on ? rknpu_power_get(npu) : rknpu_power_put(npu);
++		if (!ret)
++			client->powered = on;
++	}
++	mutex_unlock(&client->lock);
++	return ret;
++}
++
++#define RKNPU_IOCTL(func)                                               \
++	static int __##func(struct drm_device *dev, void *data,         \
++			    struct drm_file *file_priv)                 \
++	{                                                               \
++		struct rknpu_device *npu;                               \
++		int idx, ret = -ENODEV;                                 \
++		if (!drm_dev_enter(dev, &idx))                          \
++			return -ENODEV;                                 \
++		npu = dev->dev_private;                                 \
++		if (!READ_ONCE(rknpu_engine(npu)->stopping)) {                    \
++			ret = rknpu_power_get(npu);                     \
++			if (!ret) {                                     \
++				ret = func(dev, data, file_priv);       \
++				rknpu_power_put_delay(npu);             \
++			}                                               \
++		}                                                       \
++		drm_dev_exit(idx);                                      \
++		return ret;                                             \
+ 	}
+ 
+ RKNPU_IOCTL(rknpu_action_ioctl);
+@@ -757,6 +840,8 @@
+ #endif
+ 
+ static struct drm_driver rknpu_drm_driver = {
++	.open = rknpu_drm_open,
++	.postclose = rknpu_drm_postclose,
+ #if KERNEL_VERSION(5, 4, 0) <= LINUX_VERSION_CODE
+ 	.driver_features = DRIVER_GEM | DRIVER_RENDER,
+ #else
+@@ -819,11 +904,11 @@
+ 		spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+ 
+ 		job = subcore_data->job;
+-		if (job) {
++		if (job && rknpu_request(job)->deadline) {
+ 			now = ktime_get();
+ 			subcore_data->timer.busy_time +=
+-				ktime_sub(now, job->hw_recoder_time);
+-			job->hw_recoder_time = now;
++				ktime_sub(now, rknpu_request(job)->recorded[i]);
++			rknpu_request(job)->recorded[i] = now;
+ 		}
+ 
+ 		subcore_data->timer.total_busy_time =
+@@ -887,17 +972,16 @@
+ 	int ret = -EINVAL;
+ 
+ 	pdev = platform_device_register_full(&rknpu_dev_info);
+-	if (pdev) {
+-		ret = of_dma_configure_id(&pdev->dev, NULL, true, NULL);
+-		if (ret) {
+-			platform_device_unregister(pdev);
+-			pdev = NULL;
+-		}
+-	}
+-
+-	rknpu_dev->fake_dev = pdev ? &pdev->dev : NULL;
+-
+-	return ret;
++	if (IS_ERR(pdev))
++		return PTR_ERR(pdev);
++	ret = of_dma_configure_id(&pdev->dev, NULL, true, NULL);
++	if (ret) {
++		platform_device_unregister(pdev);
++		return ret;
++	}
++
++	rknpu_dev->fake_dev = &pdev->dev;
++	return 0;
+ }
+ 
+ static void drm_fake_dev_unregister(struct rknpu_device *rknpu_dev)
+@@ -910,55 +994,67 @@
+ 	pdev = to_platform_device(rknpu_dev->fake_dev);
+ 
+ 	platform_device_unregister(pdev);
+-}
+-
+-static int rknpu_drm_probe(struct rknpu_device *rknpu_dev)
+-{
+-	struct device *dev = rknpu_dev->dev;
+-	struct drm_device *drm_dev = NULL;
+-	int ret = -EINVAL;
+-
+-	drm_dev = drm_dev_alloc(&rknpu_drm_driver, dev);
+-	if (IS_ERR(drm_dev))
+-		return PTR_ERR(drm_dev);
+-
+-	/* register the DRM device */
+-	ret = drm_dev_register(drm_dev, 0);
+-	if (ret < 0)
+-		goto err_free_drm;
+-
+-	drm_dev->dev_private = rknpu_dev;
+-	rknpu_dev->drm_dev = drm_dev;
+-
+-	drm_fake_dev_register(rknpu_dev);
+-
+-	return 0;
+-
+-err_free_drm:
+-#if KERNEL_VERSION(4, 15, 0) <= LINUX_VERSION_CODE
+-	drm_dev_put(drm_dev);
+-#else
+-	drm_dev_unref(drm_dev);
+-#endif
++	rknpu_dev->fake_dev = NULL;
++}
++
++/* The platform may unbind while userspace still owns a DRM file, a
++ * mapping or a dma-buf. Keep software state with the DRM object through
++ * the last close. MMIO and power resources still belong to the platform.
++ */
++struct rknpu_drm_engine {
++	struct rknpu_engine engine;
++	struct drm_device drm;
++};
++
++static int rknpu_drm_probe(struct rknpu_device *npu)
++{
++	struct rknpu_drm_engine *owner;
++	int ret;
++
++	owner = container_of(rknpu_engine(npu), struct rknpu_drm_engine, engine);
++	ret = drm_fake_dev_register(npu);
++	if (ret)
++		return ret;
++
++	owner->drm.dev_private = npu;
++	npu->drm_dev = &owner->drm;
++	ret = drm_dev_register(&owner->drm, 0);
++	if (ret) {
++		drm_fake_dev_unregister(npu);
++		npu->drm_dev = NULL;
++	}
+ 
+ 	return ret;
+ }
+ 
+-static void rknpu_drm_remove(struct rknpu_device *rknpu_dev)
+-{
+-	struct drm_device *drm_dev = rknpu_dev->drm_dev;
+-
+-	drm_fake_dev_unregister(rknpu_dev);
+-
+-	drm_dev_unregister(drm_dev);
+-
+-#if KERNEL_VERSION(4, 15, 0) <= LINUX_VERSION_CODE
+-	drm_dev_put(drm_dev);
+-#else
+-	drm_dev_unref(drm_dev);
+-#endif
+-}
+-#endif
++static void rknpu_drm_remove(struct rknpu_device *npu)
++{
++	if (!npu->drm_dev)
++		return;
++	drm_dev_unplug(npu->drm_dev);
++	drm_fake_dev_unregister(npu);
++}
++#endif
++
++/*
++ * Only the two private, per-consumer virtual genpd devices live under
++ * this driver's power_lock. A failed runtime resume restores RPM_SUSPENDED
++ * but latches runtime_error. After resume_and_get has undone its reference,
++ * reassert that same virtual state so the next caller can retry the real
++ * power-on callback. Never change the master, the shared MMU or a physical
++ * power-domain state here. The original error is still returned to userspace.
++ */
++static void rknpu_domain_retry(struct rknpu_device *npu, struct device *pd)
++{
++	int ret;
++
++	if (npu->config != &rk3576_rknpu_config || !pm_runtime_enabled(pd) ||
++	    !pm_runtime_status_suspended(pd) || atomic_read(&pd->power.usage_count))
++		return;
++	ret = pm_runtime_set_suspended(pd);
++	if (ret && ret != -EAGAIN)
++		dev_warn(npu->dev, "cannot rearm suspended %s: %d\n", dev_name(pd), ret);
++}
+ 
+ static int rknpu_power_on(struct rknpu_device *rknpu_dev)
+ {
+@@ -1023,6 +1119,7 @@
+ 					dev,
+ 					"failed to get pm runtime for npu0, ret: %d\n",
+ 					ret);
++				rknpu_domain_retry(rknpu_dev, rknpu_dev->genpd_dev_npu0);
+ 				goto err;
+ 			}
+ 			got_npu0 = true;
+@@ -1042,6 +1139,7 @@
+ 					dev,
+ 					"failed to get pm runtime for npu1, ret: %d\n",
+ 					ret);
++				rknpu_domain_retry(rknpu_dev, rknpu_dev->genpd_dev_npu1);
+ 				goto err;
+ 			}
+ 			got_npu1 = true;
+@@ -1076,6 +1174,20 @@
+ 		goto err;
+ 	}
+ 
++#ifndef FPGA_PLATFORM
++	if (rknpu_dev->config == &rk3576_rknpu_config) {
++		struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
++
++		if (!domain || !iommu_is_dma_domain(domain) ||
++		    !rockchip_iommu_is_enabled(dev)) {
++			dev_err(dev, "RK3576 NPU translation is not active\n");
++			pm_runtime_put_sync(dev);
++			ret = -EIO;
++			goto err;
++		}
++	}
++#endif
++
+ 	if (rknpu_dev->config->state_init != NULL)
+ 		rknpu_dev->config->state_init(rknpu_dev);
+ 
+@@ -1108,38 +1220,72 @@
+ 	return ret;
+ }
+ 
+-static int rknpu_power_off(struct rknpu_device *rknpu_dev)
++static bool rknpu_jobs_pending(struct rknpu_device *npu)
++{
++	unsigned long flags;
++	bool busy = false;
++	int i;
++
++	spin_lock_irqsave(&npu->irq_lock, flags);
++	for (i = 0; i < npu->config->num_irqs; i++) {
++		struct rknpu_subcore_data *core = &npu->subcore_datas[i];
++
++		if (core->job || !list_empty(&core->todo_list)) {
++			busy = true;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&npu->irq_lock, flags);
++	return busy;
++}
++
++static int rknpu_release_power(struct rknpu_device *rknpu_dev, bool teardown)
+ {
+ 	struct device *dev = rknpu_dev->dev;
+-
+-#ifndef FPGA_PLATFORM
+ 	int ret;
++
++#ifndef FPGA_PLATFORM
+ 	bool val;
+ 
++	/* A nonblocking ioctl may have returned before its DMA is complete. */
++	if (!teardown && rknpu_jobs_pending(rknpu_dev))
++		return -EBUSY;
++
+ 	rknpu_devfreq_lock(rknpu_dev);
+ #endif
+ 
+-	pm_runtime_put_sync(dev);
++	ret = pm_runtime_put_sync(dev);
++	if (ret < 0) {
++		pm_runtime_get_noresume(dev);
++#ifndef FPGA_PLATFORM
++		rknpu_devfreq_unlock(rknpu_dev);
++#endif
++		return ret;
++	}
+ 
+ 	if (rknpu_dev->multiple_domains) {
+ #ifndef FPGA_PLATFORM
+-		/*
+-		 * Because IOMMU's runtime suspend callback is asynchronous,
+-		 * So it may be executed after the NPU is turned off after PD/CLK/VD,
+-		 * and the runtime suspend callback has a register access.
+-		 * If the PD/VD/CLK is closed, the register access will crash.
+-		 * As a workaround, it's safe to close pd stuff until iommu disabled.
+-		 * If pm runtime framework can handle this issue in the future, remove
+-		 * this.
++		/* Probe failure and unbind run while the driver core holds an
++		 * extra runtime reference. Only the RK3576 four-bank MMU has
++		 * its own pair of genpd links to keep its last MMIO powered.
+ 		 */
+-		ret = readx_poll_timeout(rockchip_iommu_is_enabled, dev, val,
+-					 !val, NPU_MMU_DISABLED_POLL_PERIOD_US,
+-					 NPU_MMU_DISABLED_POLL_TIMEOUT_US);
+-		if (ret) {
+-			LOG_DEV_ERROR(dev, "iommu still enabled\n");
+-			pm_runtime_get_sync(dev);
+-			rknpu_devfreq_unlock(rknpu_dev);
+-			return ret;
++		if (!teardown || rknpu_dev->config != &rk3576_rknpu_config) {
++			if (rknpu_dev->config == &rk3576_rknpu_config)
++				ret = readx_poll_timeout(rockchip_iommu_npu_quiescent,
++							 dev, val, val,
++							 NPU_MMU_DISABLED_POLL_PERIOD_US,
++							 RK3576_NPU_SUPPLIER_TIMEOUT_US);
++			else
++				ret = readx_poll_timeout(rockchip_iommu_is_enabled,
++							 dev, val, !val,
++							 NPU_MMU_DISABLED_POLL_PERIOD_US,
++							 NPU_MMU_DISABLED_POLL_TIMEOUT_US);
++			if (ret) {
++				LOG_DEV_ERROR(dev, "iommu did not quiesce\n");
++				pm_runtime_get_sync(dev);
++				rknpu_devfreq_unlock(rknpu_dev);
++				return ret;
++			}
+ 		}
+ #else
+ 		if (rknpu_dev->iommu_en)
+@@ -1168,6 +1314,11 @@
+ #endif
+ 
+ 	return 0;
++}
++
++static int rknpu_power_off(struct rknpu_device *rknpu_dev)
++{
++	return rknpu_release_power(rknpu_dev, false);
+ }
+ 
+ static int rknpu_register_irq(struct platform_device *pdev,
+@@ -1342,9 +1493,73 @@
+ 	return (int)invalid_core_mask;
+ }
+ 
++/*
++ * RK3576 exposes the two MMU banks inside each NPU aperture. Claim only
++ * the NPU portions, leaving the two MMU windows owned by their driver.
++ * The existing register offsets are relative to the full aperture.
++ */
++static void __iomem *r76s_map_npu_regs(struct device *dev,
++				       const struct resource *window, int core)
++{
++	struct device_node *mmu = of_parse_phandle(dev->of_node, "iommus", 0);
++	struct resource a, b;
++	int err;
++
++	if (!mmu)
++		return ERR_PTR(-ENODEV);
++	err = of_address_to_resource(mmu, 2 * core, &a);
++	if (!err)
++		err = of_address_to_resource(mmu, 2 * core + 1, &b);
++	if (!err && of_count_phandle_with_args(mmu, "power-domains",
++					       "#power-domain-cells") != 2)
++		err = -EINVAL;
++	of_node_put(mmu);
++	if (err)
++		return ERR_PTR(err);
++
++	if (resource_size(window) != 0x8000 || a.start != window->start + 0x2000 ||
++	    resource_size(&a) != 0x100 || b.start != a.end + 1 || resource_size(&b) != 0x100)
++		return ERR_PTR(-EINVAL);
++
++	if (!devm_request_mem_region(dev, window->start, a.start - window->start,
++				     dev_name(dev)) ||
++	    !devm_request_mem_region(dev, b.end + 1, window->end - b.end, dev_name(dev)))
++		return ERR_PTR(-EBUSY);
++
++	return devm_ioremap(dev, window->start, resource_size(window));
++}
++
++/* The NPU master holds its own two references, in addition to the MMU's. */
++static int r76s_attach_npu_domains(struct rknpu_device *npu)
++{
++	struct device *dev = npu->dev;
++	struct device *first, *second;
++
++	first = dev_pm_domain_attach_by_name(dev, "npu0");
++	if (IS_ERR_OR_NULL(first))
++		return dev_err_probe(dev, first ? PTR_ERR(first) : -ENODEV,
++				     "failed to attach npu0\n");
++
++	second = dev_pm_domain_attach_by_name(dev, "npu1");
++	if (IS_ERR_OR_NULL(second)) {
++		dev_pm_domain_detach(first, true);
++		return dev_err_probe(dev, second ? PTR_ERR(second) : -ENODEV,
++				     "failed to attach npu1\n");
++	}
++
++	npu->genpd_dev_npu0 = first;
++	npu->genpd_dev_npu1 = second;
++	npu->multiple_domains = true;
++	return 0;
++}
++
+ static int rknpu_probe(struct platform_device *pdev)
+ {
++#ifdef CONFIG_ROCKCHIP_RKNPU_DRM_GEM
++	struct rknpu_drm_engine *owner;
++#endif
+ 	struct resource *res = NULL;
++	struct rknpu_engine *engine;
+ 	struct rknpu_device *rknpu_dev = NULL;
+ 	struct device *dev = &pdev->dev;
+ 	struct device *virt_dev = NULL;
+@@ -1363,12 +1578,20 @@
+ 		return -ENODEV;
+ 	}
+ 
+-	rknpu_dev = devm_kzalloc(dev, sizeof(*rknpu_dev), GFP_KERNEL);
+-	if (!rknpu_dev) {
++#ifdef CONFIG_ROCKCHIP_RKNPU_DRM_GEM
++	owner = devm_drm_dev_alloc(dev, &rknpu_drm_driver, struct rknpu_drm_engine, drm);
++	if (IS_ERR(owner))
++		return PTR_ERR(owner);
++	engine = &owner->engine;
++#else
++	engine = devm_kzalloc(dev, sizeof(*engine), GFP_KERNEL);
++	if (!engine) {
+ 		LOG_DEV_ERROR(dev, "failed to allocate rknpu device!\n");
+ 		return -ENOMEM;
+ 	}
+-
++#endif
++
++	rknpu_dev = &engine->device;
+ 	config = of_device_get_match_data(dev);
+ 	if (!config)
+ 		return -EINVAL;
+@@ -1394,6 +1617,8 @@
+ 	dev_set_drvdata(dev, rknpu_dev);
+ 
+ 	rknpu_dev->iommu_en = rknpu_is_iommu_enable(dev);
++	if (config == &rk3576_rknpu_config && !rknpu_dev->iommu_en)
++		return dev_err_probe(dev, -ENODEV, "RK3576 requires an active IOMMU\n");
+ 	if (rknpu_dev->iommu_en) {
+ 		rknpu_dev->iommu_group = iommu_group_get(dev);
+ 		if (!rknpu_dev->iommu_group)
+@@ -1411,13 +1636,18 @@
+ 	rknpu_dev->bypass_irq_handler = bypass_irq_handler;
+ 	rknpu_dev->bypass_soft_reset = bypass_soft_reset;
+ 
+-	rknpu_reset_get(rknpu_dev);
++	ret = rknpu_reset_get(rknpu_dev);
++	if (config == &rk3576_rknpu_config && ret != 4) {
++		ret = dev_err_probe(dev, ret < 0 ? ret : -EINVAL,
++				    "RK3576 requires four core and CBUF resets\n");
++		goto err_release_iommu;
++	}
+ 
+ 	rknpu_dev->num_clks = devm_clk_bulk_get_all(dev, &rknpu_dev->clks);
+ 	if (rknpu_dev->num_clks < 1) {
+ 		LOG_DEV_ERROR(dev, "failed to get clk source for rknpu\n");
+ #ifndef FPGA_PLATFORM
+-		ret = -ENODEV;
++		ret = rknpu_dev->num_clks < 0 ? rknpu_dev->num_clks : -ENODEV;
+ 		goto err_release_iommu;
+ #endif
+ 	}
+@@ -1469,16 +1699,19 @@
+ 			goto err_release_iommu;
+ 		}
+ 
+-		rknpu_dev->base[i] = devm_ioremap_resource(dev, res);
+-		if (PTR_ERR(rknpu_dev->base[i]) == -EBUSY) {
+-			rknpu_dev->base[i] = devm_ioremap(dev, res->start,
+-							  resource_size(res));
+-		}
+-
+-		if (IS_ERR(rknpu_dev->base[i])) {
+-			LOG_DEV_ERROR(dev,
+-				      "failed to remap register for rknpu\n");
+-			ret = PTR_ERR(rknpu_dev->base[i]);
++		if (config == &rk3576_rknpu_config) {
++			rknpu_dev->base[i] = r76s_map_npu_regs(dev, res, i);
++		} else {
++			rknpu_dev->base[i] = devm_ioremap_resource(dev, res);
++			if (PTR_ERR(rknpu_dev->base[i]) == -EBUSY)
++				rknpu_dev->base[i] = devm_ioremap(dev, res->start,
++								  resource_size(res));
++		}
++
++		if (IS_ERR_OR_NULL(rknpu_dev->base[i])) {
++			ret = dev_err_probe(dev, rknpu_dev->base[i] ?
++					    PTR_ERR(rknpu_dev->base[i]) : -ENOMEM,
++					    "failed to map NPU core %d\n", i);
+ 			goto err_release_iommu;
+ 		}
+ 	}
+@@ -1503,13 +1736,6 @@
+ 		LOG_DEV_WARN(dev, "bypass irq handler!\n");
+ 	}
+ 
+-#ifdef CONFIG_ROCKCHIP_RKNPU_DRM_GEM
+-	ret = rknpu_drm_probe(rknpu_dev);
+-	if (ret) {
+-		LOG_DEV_ERROR(dev, "failed to probe device for rknpu\n");
+-		goto err_release_iommu;
+-	}
+-#endif
+ #ifdef CONFIG_ROCKCHIP_RKNPU_DMA_HEAP
+ 	rknpu_dev->miscdev.minor = MISC_DYNAMIC_MINOR;
+ 	rknpu_dev->miscdev.name = "rknpu";
+@@ -1533,20 +1759,15 @@
+ 		     DRIVER_DATE);
+ #endif
+ 
+-#ifdef CONFIG_ROCKCHIP_RKNPU_FENCE
+-	ret = rknpu_fence_context_alloc(rknpu_dev);
+-	if (ret) {
+-		LOG_DEV_ERROR(dev,
+-			      "failed to allocate fence context for rknpu\n");
+-		goto err_remove_drv;
+-	}
+-#endif
+-
+ 	platform_set_drvdata(pdev, rknpu_dev);
+ 
+ 	pm_runtime_enable(dev);
+ 
+-	if (of_count_phandle_with_args(dev->of_node, "power-domains",
++	if (config == &rk3576_rknpu_config) {
++		ret = r76s_attach_npu_domains(rknpu_dev);
++		if (ret)
++			goto err_detach_pm;
++	} else if (of_count_phandle_with_args(dev->of_node, "power-domains",
+ 				       "#power-domain-cells") > 1) {
+ 		virt_dev = dev_pm_domain_attach_by_name(dev, "npu0");
+ 		if (!IS_ERR(virt_dev))
+@@ -1567,7 +1788,9 @@
+ 		goto err_detach_pm;
+ 
+ #ifndef FPGA_PLATFORM
+-	rknpu_devfreq_init(rknpu_dev);
++	ret = rknpu_devfreq_init(rknpu_dev);
++	if (ret == -EPROBE_DEFER || (ret && config == &rk3576_rknpu_config))
++		goto err_devfreq_remove;
+ #endif
+ 
+ 	// set default power put delay to 3s
+@@ -1579,8 +1802,8 @@
+ 		ret = -ENOMEM;
+ 		goto err_devfreq_remove;
+ 	}
+-	INIT_DEFERRABLE_WORK(&rknpu_dev->power_off_work,
+-			     rknpu_power_off_delay_work);
++	INIT_DELAYED_WORK(&rknpu_dev->power_off_work, rknpu_power_off_delay_work);
++	rknpu_job_init(rknpu_dev);
+ 
+ 	if (IS_ENABLED(CONFIG_NO_GKI) &&
+ 	    IS_ENABLED(CONFIG_ROCKCHIP_RKNPU_SRAM) && rknpu_dev->iommu_en) {
+@@ -1604,14 +1827,22 @@
+ 	if (rknpu_dev->iommu_en)
+ 		rknpu_iommu_init_domain(rknpu_dev);
+ 
+-	rknpu_power_off(rknpu_dev);
+-	atomic_set(&rknpu_dev->power_refcount, 0);
++	atomic_set(&rknpu_dev->power_refcount, 1);
+ 	atomic_set(&rknpu_dev->cmdline_power_refcount, 0);
+ 	atomic_set(&rknpu_dev->iommu_domain_refcount, 0);
+ 
++#ifdef CONFIG_ROCKCHIP_RKNPU_DRM_GEM
++	ret = rknpu_drm_probe(rknpu_dev);
++	if (ret)
++		goto err_remove_wq;
++#endif
+ 	rknpu_debugger_init(rknpu_dev);
+ 	rknpu_init_timer(rknpu_dev);
+ 
++	/* The driver core releases its supplier reference after probe returns.
++	 * A synchronous put here would always time out waiting for the MMU.
++	 */
++	rknpu_power_put_delay(rknpu_dev);
+ 	return 0;
+ 
+ err_remove_wq:
+@@ -1622,7 +1853,7 @@
+ #ifndef FPGA_PLATFORM
+ 	rknpu_devfreq_remove(rknpu_dev);
+ #endif
+-	rknpu_power_off(rknpu_dev);
++	rknpu_release_power(rknpu_dev, true);
+ 
+ err_detach_pm:
+ 	if (rknpu_dev->multiple_domains) {
+@@ -1635,7 +1866,9 @@
+ 	}
+ 	pm_runtime_disable(dev);
+ 
++#ifdef CONFIG_ROCKCHIP_RKNPU_DMA_HEAP
+ err_remove_drv:
++#endif
+ #ifdef CONFIG_ROCKCHIP_RKNPU_DRM_GEM
+ 	rknpu_drm_remove(rknpu_dev);
+ #endif
+@@ -1659,10 +1892,15 @@
+ 	struct rknpu_device *rknpu_dev = platform_get_drvdata(pdev);
+ 	int i = 0;
+ 
++	if (rknpu_job_shutdown(rknpu_dev))
++		dev_crit(&pdev->dev, "cannot confirm DMA stop, retaining job buffers\n");
++#ifdef CONFIG_ROCKCHIP_RKNPU_DRM_GEM
++	rknpu_drm_remove(rknpu_dev);
++#endif
++	rknpu_debugger_remove(rknpu_dev);
+ 	cancel_delayed_work_sync(&rknpu_dev->power_off_work);
+ 	destroy_workqueue(rknpu_dev->power_off_wq);
+ 
+-	rknpu_debugger_remove(rknpu_dev);
+ 	rknpu_cancel_timer(rknpu_dev);
+ 
+ 	if (rknpu_dev->config->cache_sgt_init != NULL) {
+@@ -1688,9 +1926,6 @@
+ 		iommu_group_put(rknpu_dev->iommu_group);
+ 	}
+ 
+-#ifdef CONFIG_ROCKCHIP_RKNPU_DRM_GEM
+-	rknpu_drm_remove(rknpu_dev);
+-#endif
+ #ifdef CONFIG_ROCKCHIP_RKNPU_DMA_HEAP
+ 	misc_deregister(&(rknpu_dev->miscdev));
+ #endif
+@@ -1701,16 +1936,16 @@
+ 
+ 	mutex_lock(&rknpu_dev->power_lock);
+ 	if (atomic_read(&rknpu_dev->power_refcount) > 0)
+-		rknpu_power_off(rknpu_dev);
++		rknpu_release_power(rknpu_dev, true);
+ 	mutex_unlock(&rknpu_dev->power_lock);
+ 
+ 	if (rknpu_dev->multiple_domains) {
++		if (rknpu_dev->genpd_dev_npu2)
++			dev_pm_domain_detach(rknpu_dev->genpd_dev_npu2, true);
++		if (rknpu_dev->genpd_dev_npu1)
++			dev_pm_domain_detach(rknpu_dev->genpd_dev_npu1, true);
+ 		if (rknpu_dev->genpd_dev_npu0)
+ 			dev_pm_domain_detach(rknpu_dev->genpd_dev_npu0, true);
+-		if (rknpu_dev->genpd_dev_npu1)
+-			dev_pm_domain_detach(rknpu_dev->genpd_dev_npu1, true);
+-		if (rknpu_dev->genpd_dev_npu2)
+-			dev_pm_domain_detach(rknpu_dev->genpd_dev_npu2, true);
+ 	}
+ 
+ 	pm_runtime_disable(&pdev->dev);
+@@ -1727,22 +1962,38 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = pm_runtime_force_suspend(dev);
++	if (rknpu_jobs_pending(rknpu_dev))
++		ret = -EBUSY;
++	else
++		ret = pm_runtime_force_suspend(dev);
+ 	if (ret) {
+-		rknpu_power_put(rknpu_dev);
+-		return ret;
+-	}
+-
+-	return 0;
++		if (rknpu_dev->config == &rk3576_rknpu_config)
++			rknpu_queue_power_put(rknpu_dev, 0);
++		else
++			rknpu_power_put(rknpu_dev);
++	}
++
++	return ret;
+ }
+ 
+ static int rknpu_resume(struct device *dev)
+ {
+ 	struct rknpu_device *rknpu_dev = dev_get_drvdata(dev);
+-
+-	rknpu_power_put_delay(rknpu_dev);
+-
+-	return pm_runtime_force_resume(dev);
++	int ret;
++
++	if (rknpu_dev->config != &rk3576_rknpu_config) {
++		rknpu_power_put_delay(rknpu_dev);
++		return pm_runtime_force_resume(dev);
++	}
++
++	/*
++	 * Supplier suspend needs pm_wq, which is frozen during system
++	 * sleep. Balance the suspend reference on our freezable queue
++	 * after restoring runtime PM, even with a zero user delay.
++	 */
++	ret = pm_runtime_force_resume(dev);
++	rknpu_queue_power_put(rknpu_dev, READ_ONCE(rknpu_dev->power_put_delay));
++	return ret;
+ }
+ #endif
+ 
+--- a/src/rknpu_reset.c
++++ b/src/rknpu_reset.c
+@@ -6,6 +6,8 @@
+ 
+ #include <linux/delay.h>
+ #include <linux/iommu.h>
++#include <linux/of.h>
++#include <soc/rockchip/rockchip_iommu.h>
+ 
+ #include "rknpu_reset.h"
+ 
+@@ -95,63 +97,72 @@
+ }
+ #endif
+ 
+-int rknpu_soft_reset(struct rknpu_device *rknpu_dev)
++int rknpu_reset_hw(struct rknpu_device *rknpu_dev, bool removing)
+ {
+ #ifndef FPGA_PLATFORM
+ 	struct iommu_domain *domain = NULL;
+-	struct rknpu_subcore_data *subcore_data = NULL;
+ 	int ret = 0, i = 0;
+ 
+-	if (rknpu_dev->bypass_soft_reset) {
+-		LOG_WARN("bypass soft reset\n");
+-		return 0;
+-	}
+-
+-	if (!mutex_trylock(&rknpu_dev->reset_lock))
+-		return 0;
+-
+-	rknpu_dev->soft_reseting = true;
+-
++	lockdep_assert_held(&rknpu_dev->reset_lock);
++	lockdep_assert_held(&rknpu_dev->power_lock);
++	if (READ_ONCE(rknpu_dev->bypass_soft_reset) && !removing)
++		return -EPERM;
+ 	msleep(100);
+-
+-	for (i = 0; i < rknpu_dev->config->num_irqs; ++i) {
+-		subcore_data = &rknpu_dev->subcore_datas[i];
+-		wake_up(&subcore_data->job_done_wq);
+-	}
+ 
+ 	LOG_INFO("soft reset, num: %d\n", rknpu_dev->num_srsts);
+ 
+-	for (i = 0; i < rknpu_dev->num_srsts; ++i)
+-		ret |= rknpu_reset_assert(rknpu_dev->srsts[i]);
++	for (i = 0; i < rknpu_dev->num_srsts; ++i) {
++		int err = rknpu_reset_assert(rknpu_dev->srsts[i]);
++
++		if (!ret)
++			ret = err;
++	}
+ 
+ 	udelay(10);
+ 
+-	for (i = 0; i < rknpu_dev->num_srsts; ++i)
+-		ret |= rknpu_reset_deassert(rknpu_dev->srsts[i]);
++	for (i = 0; i < rknpu_dev->num_srsts; ++i) {
++		int err = rknpu_reset_deassert(rknpu_dev->srsts[i]);
++
++		if (!ret)
++			ret = err;
++	}
+ 
+ 	udelay(10);
+ 
+ 	if (ret) {
+ 		LOG_DEV_ERROR(rknpu_dev->dev,
+ 			      "failed to soft reset for rknpu: %d\n", ret);
+-		mutex_unlock(&rknpu_dev->reset_lock);
+ 		return ret;
+ 	}
+ 
+ 	if (rknpu_dev->iommu_en)
+ 		domain = iommu_get_domain_for_dev(rknpu_dev->dev);
+ 
+-	if (domain) {
++	if (of_device_is_compatible(rknpu_dev->dev->of_node,
++				    "rockchip,rk3576-rknpu")) {
++		/*
++		 * Linux 6.18 keeps the same default DMA domain attached.
++		 * Detaching and reattaching it does not reprogram the MMU
++		 * after a core reset. Reinstall all four banks, whether the
++		 * reset preserved their register state or discarded it.
++		 */
++		if (!domain || !iommu_is_dma_domain(domain))
++			ret = -EIO;
++		else
++			ret = rockchip_iommu_enable(rknpu_dev->dev);
++		if (!ret && !rockchip_iommu_is_enabled(rknpu_dev->dev))
++			ret = -EIO;
++	} else if (domain) {
+ 		iommu_detach_device(domain, rknpu_dev->dev);
+-		iommu_attach_device(domain, rknpu_dev->dev);
++		ret = iommu_attach_device(domain, rknpu_dev->dev);
+ 	}
+-
+-	rknpu_dev->soft_reseting = false;
++	if (ret) {
++		LOG_DEV_ERROR(rknpu_dev->dev, "MMU restore failed: %d\n", ret);
++		return ret;
++	}
+ 
+ 	if (rknpu_dev->config->state_init != NULL)
+ 		rknpu_dev->config->state_init(rknpu_dev);
+-
+-	mutex_unlock(&rknpu_dev->reset_lock);
+ #endif
+ 
+ 	return 0;
+--- a/src/rknpu_job.c
++++ b/src/rknpu_job.c
+@@ -4,10 +4,14 @@
+  * Author: Felix Zeng <felix.zeng@rock-chips.com>
+  */
+ 
++#include <linux/file.h>
++#include <linux/platform_device.h>
++#include <linux/interrupt.h>
+ #include <linux/slab.h>
+ #include <linux/delay.h>
+ #include <linux/sync_file.h>
+ #include <linux/io.h>
++#include <linux/pm_runtime.h>
+ 
+ #include "rknpu_ioctl.h"
+ #include "rknpu_drv.h"
+@@ -104,175 +108,97 @@
+ 	if (job->fence)
+ 		dma_fence_put(job->fence);
+ 
+-	/*
+-	 * When args_owner is true, job->args points into the tail of the same
+-	 * allocation as job (see rknpu_job_alloc). Freeing job also frees args.
++	kfree(rknpu_request(job));
++}
++
++static void rknpu_job_cleanup_work(struct work_struct *work)
++{
++	struct rknpu_job *job = container_of(work, struct rknpu_job, cleanup_work);
++
++	rknpu_job_free(job);
++}
++
++/* Allocation belongs to the ioctl, a second reference belongs to the
++ * hardware queue until the last IRQ or a verified device-wide reset.
++ * A synchronous submit may also be interrupted while DMA is outstanding.
++ */
++static void rknpu_job_put(struct rknpu_job *job, bool defer)
++{
++	if (!refcount_dec_and_test(&rknpu_request(job)->refs))
++		return;
++	if (defer)
++		queue_work(job->rknpu_dev->power_off_wq, &job->cleanup_work);
++	else
++		rknpu_job_free(job);
++}
++
++static struct rknpu_job *rknpu_job_alloc(struct rknpu_device *npu,
++					  struct rknpu_submit *args)
++{
++	struct rknpu_request *request;
++	struct rknpu_job *job;
++	int i;
++#ifdef CONFIG_ROCKCHIP_RKNPU_DRM_GEM
++	struct rknpu_gem_object *obj;
++#endif
++
++	request = kzalloc(sizeof(*request), GFP_KERNEL);
++	if (!request)
++		return NULL;
++	job = &request->job;
++
++	job->rknpu_dev = npu;
++	job->args = &request->args;
++	job->args_owner = true;
++	*job->args = *args;
++	job->iommu_domain_id = args->iommu_domain_id;
++	refcount_set(&rknpu_request(job)->refs, 1);
++	init_completion(&rknpu_request(job)->finished);
++	INIT_LIST_HEAD(&rknpu_request(job)->pending);
++	INIT_WORK(&job->cleanup_work, rknpu_job_cleanup_work);
++	for (i = 0; i < npu->config->num_irqs; i++) {
++		atomic_set(&job->submit_count[i], 0);
++		INIT_LIST_HEAD(&job->head[i]);
++	}
++#ifdef CONFIG_ROCKCHIP_RKNPU_DRM_GEM
++	obj = (struct rknpu_gem_object *)(uintptr_t)args->task_obj_addr;
++	rknpu_gem_object_get(&obj->base);
++#endif
++	return job;
++}
++
++/* Caller has removed the unique pending-list entry. No driver spinlock
++ * may be held while signal callbacks are invoked.
++ */
++static void rknpu_job_complete(struct rknpu_job *job, int status)
++{
++	rknpu_iommu_domain_put(job->rknpu_dev);
++	job->ret = status;
++	if (job->fence) {
++		if (status)
++			dma_fence_set_error(job->fence, status);
++		dma_fence_signal(job->fence);
++	}
++	complete(&rknpu_request(job)->finished);
++	rknpu_job_put(job, true);
++}
++
++static int rknpu_job_wait(struct rknpu_job *job, struct rknpu_submit *args)
++{
++	int index = rknpu_wait_core_index(job->args->core_mask);
++
++	/* A reset that cannot stop DMA retains the queue reference and any
++	 * output fence. A fatal signal can still release the ioctl owner.
+ 	 */
+-	kfree(job);
+-}
+-
+-static int rknpu_job_cleanup(struct rknpu_job *job)
+-{
+-	rknpu_job_free(job);
+-
+-	return 0;
+-}
+-
+-static void rknpu_job_cleanup_work(struct work_struct *work)
+-{
+-	struct rknpu_job *job =
+-		container_of(work, struct rknpu_job, cleanup_work);
+-
+-	rknpu_job_cleanup(job);
+-}
+-
+-static inline struct rknpu_job *rknpu_job_alloc(struct rknpu_device *rknpu_dev,
+-						struct rknpu_submit *args)
+-{
+-	struct rknpu_job *job = NULL;
+-	int i = 0;
+-	bool need_copy = !!(args->flags & RKNPU_JOB_NONBLOCK);
+-#ifdef CONFIG_ROCKCHIP_RKNPU_DRM_GEM
+-	struct rknpu_gem_object *task_obj = NULL;
+-#endif
+-
+-	/*
+-	 * For NONBLOCK jobs we need a private copy of args that outlives the
+-	 * caller's stack frame. Fold both allocations into one to save an
+-	 * kmalloc/kfree pair per async submit.
+-	 */
+-	if (need_copy)
+-		job = kzalloc(sizeof(*job) + sizeof(*args), GFP_KERNEL);
+-	else
+-		job = kzalloc(sizeof(*job), GFP_KERNEL);
+-	if (!job)
+-		return NULL;
+-
+-	job->timestamp = ktime_get();
+-	job->rknpu_dev = rknpu_dev;
+-	job->use_core_num = (args->core_mask & RKNPU_CORE0_MASK) +
+-			    ((args->core_mask & RKNPU_CORE1_MASK) >> 1) +
+-			    ((args->core_mask & RKNPU_CORE2_MASK) >> 2);
+-	atomic_set(&job->run_count, job->use_core_num);
+-	atomic_set(&job->interrupt_count, job->use_core_num);
+-	job->iommu_domain_id = args->iommu_domain_id;
+-	for (i = 0; i < rknpu_dev->config->num_irqs; i++)
+-		atomic_set(&job->submit_count[i], 0);
+-#ifdef CONFIG_ROCKCHIP_RKNPU_DRM_GEM
+-	task_obj = (struct rknpu_gem_object *)(uintptr_t)args->task_obj_addr;
+-	if (task_obj)
+-		rknpu_gem_object_get(&task_obj->base);
+-#endif
+-
+-	if (!need_copy) {
+-		job->args = args;
+-		job->args_owner = false;
+-		return job;
+-	}
+-
+-	/* args lives in the tail of the job allocation */
+-	job->args = (struct rknpu_submit *)(job + 1);
+-	*job->args = *args;
+-	job->args_owner = true;
+-
+-	INIT_WORK(&job->cleanup_work, rknpu_job_cleanup_work);
+-
+-	return job;
+-}
+-
+-static inline int rknpu_job_wait(struct rknpu_job *job)
+-{
+-	struct rknpu_device *rknpu_dev = job->rknpu_dev;
+-	struct rknpu_submit *args = job->args;
+-	struct rknpu_task *last_task = NULL;
+-	struct rknpu_subcore_data *subcore_data = NULL;
+-	struct rknpu_job *entry, *q;
+-	void __iomem *rknpu_core_base = NULL;
+-	int core_index = rknpu_wait_core_index(job->args->core_mask);
+-	unsigned long flags;
+-	int wait_count = 0;
+-	bool continue_wait = false;
+-	int ret = -EINVAL;
+-	int i = 0;
+-
+-	subcore_data = &rknpu_dev->subcore_datas[core_index];
+-
+-	do {
+-		ret = wait_event_timeout(subcore_data->job_done_wq,
+-					 job->flags & RKNPU_JOB_DONE ||
+-						 rknpu_dev->soft_reseting,
+-					 msecs_to_jiffies(args->timeout));
+-
+-		if (++wait_count >= 3)
+-			break;
+-
+-		if (ret == 0) {
+-			int64_t elapse_time_us = 0;
+-			spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+-			elapse_time_us = ktime_us_delta(ktime_get(),
+-							job->hw_commit_time);
+-			continue_wait =
+-				job->hw_commit_time == 0 ?
+-					true :
+-					(elapse_time_us < args->timeout * 1000);
+-			spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+-			LOG_ERROR(
+-				"job: %p, mask: %#x, job iommu domain id: %d, dev iommu domain id: %d, wait_count: %d, continue wait: %d, commit elapse time: %lldus, wait time: %lldus, timeout: %uus\n",
+-				job, args->core_mask, job->iommu_domain_id,
+-				rknpu_dev->iommu_domain_id, wait_count,
+-				continue_wait,
+-				(job->hw_commit_time == 0 ? 0 : elapse_time_us),
+-				ktime_us_delta(ktime_get(), job->timestamp),
+-				args->timeout * 1000);
+-		}
+-	} while (ret == 0 && continue_wait);
+-
+-	last_task = job->last_task;
+-	if (!last_task) {
+-		spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+-		for (i = 0; i < job->use_core_num; i++) {
+-			subcore_data = &rknpu_dev->subcore_datas[i];
+-			list_for_each_entry_safe(
+-				entry, q, &subcore_data->todo_list, head[i]) {
+-				if (entry == job) {
+-					list_del(&job->head[i]);
+-					break;
+-				}
+-			}
+-		}
+-		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+-
+-		LOG_ERROR("job commit failed\n");
+-		return ret < 0 ? ret : -EINVAL;
+-	}
+-
+-	last_task->int_status = job->int_status[core_index];
+-
+-	if (ret <= 0) {
+-		args->task_counter = 0;
+-		rknpu_core_base = rknpu_dev->base[core_index];
+-		if (args->flags & RKNPU_JOB_PC) {
+-			uint32_t task_status = REG_READ(
+-				rknpu_dev->config->pc_task_status_offset);
+-			args->task_counter =
+-				(task_status &
+-				 rknpu_dev->config->pc_task_number_mask);
+-		}
+-
+-		LOG_ERROR(
+-			"failed to wait job, task counter: %d, flags: %#x, ret = %d, elapsed time: %lldus\n",
+-			args->task_counter, args->flags, ret,
+-			ktime_us_delta(ktime_get(), job->timestamp));
+-
+-		return ret < 0 ? ret : -ETIMEDOUT;
+-	}
+-
+-	if (!(job->flags & RKNPU_JOB_DONE))
+-		return -EINVAL;
+-
++	if (wait_for_completion_killable(&rknpu_request(job)->finished))
++		return -EINTR;
++	if (job->ret)
++		return job->ret;
++
++	job->last_task->int_status = job->int_status[index];
+ 	args->task_counter = args->task_number;
+ 	args->hw_elapse_time = job->hw_elapse_time;
+-
++	args->core_mask = job->args->core_mask;
+ 	return 0;
+ }
+ 
+@@ -302,7 +228,6 @@
+ 	int i = 0;
+ 	int submit_index = atomic_read(&job->submit_count[core_index]);
+ 	int max_submit_number = rknpu_dev->config->max_submit_number;
+-	unsigned long flags;
+ 
+ 	if (!task_obj) {
+ 		job->ret = -EINVAL;
+@@ -348,13 +273,7 @@
+ 	first_task = &task_base[task_start];
+ 	last_task = &task_base[task_end];
+ 
+-	if (rknpu_dev->config->pc_dma_ctrl) {
+-		spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+-		REG_WRITE(first_task->regcmd_addr, RKNPU_OFFSET_PC_DATA_ADDR);
+-		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+-	} else {
+-		REG_WRITE(first_task->regcmd_addr, RKNPU_OFFSET_PC_DATA_ADDR);
+-	}
++	REG_WRITE(first_task->regcmd_addr, RKNPU_OFFSET_PC_DATA_ADDR);
+ 
+ 	REG_WRITE((first_task->regcfg_amount + RKNPU_PC_DATA_EXTRA_AMOUNT +
+ 		   pc_data_amount_scale - 1) /
+@@ -371,7 +290,6 @@
+ 
+ 	REG_WRITE(args->task_base_addr, RKNPU_OFFSET_PC_DMA_BASE_ADDR);
+ 
+-	job->first_task = first_task;
+ 	job->last_task = last_task;
+ 	job->int_mask[core_index] = last_task->int_mask;
+ 
+@@ -387,16 +305,9 @@
+ 	struct rknpu_device *rknpu_dev = job->rknpu_dev;
+ 	struct rknpu_submit *args = job->args;
+ 	void __iomem *rknpu_core_base = rknpu_dev->base[core_index];
+-	unsigned long flags;
+ 
+ 	// switch to slave mode
+-	if (rknpu_dev->config->pc_dma_ctrl) {
+-		spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+-		REG_WRITE(0x1, RKNPU_OFFSET_PC_DATA_ADDR);
+-		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+-	} else {
+-		REG_WRITE(0x1, RKNPU_OFFSET_PC_DATA_ADDR);
+-	}
++	REG_WRITE(0x1, RKNPU_OFFSET_PC_DATA_ADDR);
+ 
+ 	if (!(args->flags & RKNPU_JOB_PC)) {
+ 		job->ret = -EINVAL;
+@@ -433,83 +344,94 @@
+ 	}
+ }
+ 
+-static void rknpu_job_next(struct rknpu_device *rknpu_dev, int core_index)
+-{
+-	struct rknpu_job *job = NULL;
+-	struct rknpu_subcore_data *subcore_data = NULL;
+-	unsigned long flags;
+-
+-	if (rknpu_dev->soft_reseting)
++/* IRQ, dispatch, timer and reset claim all use irq_lock. A job is in the
++ * pending list once, even while one core is running another job or has
++ * already delivered its half of the completion.
++ */
++static ktime_t rknpu_earliest_deadline(struct rknpu_device *npu)
++{
++	ktime_t first = 0;
++	int i;
++
++	lockdep_assert_held(&npu->irq_lock);
++	for (i = 0; i < npu->config->num_irqs; i++) {
++		struct rknpu_job *job = npu->subcore_datas[i].job;
++		ktime_t due = job ? rknpu_request(job)->deadline : 0;
++
++		if (due && (!first || due < first))
++			first = due;
++	}
++	return first;
++}
++
++static void rknpu_arm_deadline(struct rknpu_device *npu)
++{
++	ktime_t first;
++	s64 delta;
++
++	lockdep_assert_held(&npu->irq_lock);
++	if (npu->soft_reseting || rknpu_engine(npu)->stopping)
+ 		return;
+-
+-	subcore_data = &rknpu_dev->subcore_datas[core_index];
+-
+-	spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+-
+-	if (subcore_data->job || list_empty(&subcore_data->todo_list)) {
+-		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
++	first = rknpu_earliest_deadline(npu);
++	/* Keep an earlier wake-up across back-to-back short jobs. The worker
++	 * rechecks all slots under irq_lock and never resumes idle hardware.
++	 */
++	if (!first || (rknpu_engine(npu)->deadline && first >= rknpu_engine(npu)->deadline))
+ 		return;
+-	}
+-
+-	job = list_first_entry(&subcore_data->todo_list, struct rknpu_job,
+-			       head[core_index]);
+-
+-	list_del_init(&job->head[core_index]);
+-	subcore_data->job = job;
++	rknpu_engine(npu)->deadline = first;
++	delta = ktime_to_ns(ktime_sub(first, ktime_get()));
++	mod_delayed_work(npu->power_off_wq, &rknpu_engine(npu)->timeout,
++			 delta > 0 ? nsecs_to_jiffies64(delta) + 1 : 0);
++}
++
++static void rknpu_job_next(struct rknpu_device *npu, int i)
++{
++	struct rknpu_subcore_data *core = &npu->subcore_datas[i];
++	struct rknpu_job *job;
++	int j;
++
++	lockdep_assert_held(&npu->irq_lock);
++	if (core->job || list_empty(&core->todo_list))
++		return;
++	job = list_first_entry(&core->todo_list, struct rknpu_job, head[i]);
++	list_del_init(&job->head[i]);
++	core->job = job;
++	if (!atomic_dec_and_test(&job->run_count))
++		return;
++
++	/* UAPI timeout is in milliseconds and starts at hardware dispatch,
++	 * not when the first of two necessary cores was reserved.
++	 */
+ 	job->hw_commit_time = ktime_get();
+-	job->hw_recoder_time = job->hw_commit_time;
+-	spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+-
+-	if (atomic_dec_and_test(&job->run_count))
+-		rknpu_job_commit(job);
+-}
+-
+-static void rknpu_job_done(struct rknpu_job *job, int ret, int core_index)
+-{
+-	struct rknpu_device *rknpu_dev = job->rknpu_dev;
+-	struct rknpu_subcore_data *subcore_data = NULL;
++	rknpu_request(job)->deadline = ktime_add_ms(job->hw_commit_time, job->args->timeout);
++	for (j = 0; j < npu->config->num_irqs; j++)
++		rknpu_request(job)->recorded[j] = job->hw_commit_time;
++	rknpu_job_commit(job);
++}
++
++static bool rknpu_job_done(struct rknpu_job *job, int i)
++{
++	struct rknpu_device *npu = job->rknpu_dev;
++	struct rknpu_subcore_data *core = &npu->subcore_datas[i];
++	int max_submit = npu->config->max_submit_number;
++	int tasks = rknpu_get_task_number(job, i);
+ 	ktime_t now;
+-	unsigned long flags;
+-	int max_submit_number = rknpu_dev->config->max_submit_number;
+-
+-	if (atomic_inc_return(&job->submit_count[core_index]) <
+-	    (rknpu_get_task_number(job, core_index) + max_submit_number - 1) /
+-		    max_submit_number) {
+-		rknpu_job_subcore_commit(job, core_index);
+-		return;
+-	}
+-
+-	subcore_data = &rknpu_dev->subcore_datas[core_index];
+-
+-	spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+-	subcore_data->job = NULL;
+-	subcore_data->task_num -= rknpu_get_task_number(job, core_index);
++
++	lockdep_assert_held(&npu->irq_lock);
++	if (atomic_inc_return(&job->submit_count[i]) < DIV_ROUND_UP(tasks, max_submit)) {
++		rknpu_job_subcore_commit(job, i);
++		return false;
++	}
++
+ 	now = ktime_get();
++	core->job = NULL;
++	core->task_num -= tasks;
++	core->timer.busy_time += ktime_sub(now, rknpu_request(job)->recorded[i]);
+ 	job->hw_elapse_time = ktime_sub(now, job->hw_commit_time);
+-	subcore_data->timer.busy_time += ktime_sub(now, job->hw_recoder_time);
+-	spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+-
+-	if (atomic_dec_and_test(&job->interrupt_count)) {
+-		int use_core_num = job->use_core_num;
+-
+-		rknpu_iommu_domain_put(rknpu_dev);
+-
+-		job->flags |= RKNPU_JOB_DONE;
+-		job->ret = ret;
+-
+-		if (job->fence)
+-			dma_fence_signal(job->fence);
+-
+-		if (job->flags & RKNPU_JOB_ASYNC)
+-			schedule_work(&job->cleanup_work);
+-
+-		if (use_core_num > 1)
+-			wake_up(&(&rknpu_dev->subcore_datas[0])->job_done_wq);
+-		else
+-			wake_up(&subcore_data->job_done_wq);
+-	}
+-
+-	rknpu_job_next(rknpu_dev, core_index);
++	if (!atomic_dec_and_test(&job->interrupt_count))
++		return false;
++	list_del_init(&rknpu_request(job)->pending);
++	return true;
+ }
+ 
+ static int rknpu_schedule_core_index(struct rknpu_device *rknpu_dev)
+@@ -529,94 +451,43 @@
+ 	return core_index;
+ }
+ 
+-static void rknpu_job_schedule(struct rknpu_job *job)
+-{
+-	struct rknpu_device *rknpu_dev = job->rknpu_dev;
+-	struct rknpu_subcore_data *subcore_data = NULL;
+-	int i = 0, core_index = 0;
++static int rknpu_job_schedule(struct rknpu_job *job)
++{
++	struct rknpu_device *npu = job->rknpu_dev;
+ 	unsigned long flags;
+-
+-	if (job->args->core_mask == RKNPU_CORE_AUTO_MASK) {
+-		core_index = rknpu_schedule_core_index(rknpu_dev);
+-		job->args->core_mask = rknpu_core_mask(core_index);
+-		job->use_core_num = 1;
+-		atomic_set(&job->run_count, job->use_core_num);
+-		atomic_set(&job->interrupt_count, job->use_core_num);
+-	}
+-
+-	if (rknpu_iommu_domain_get_and_switch(rknpu_dev, job->iommu_domain_id)) {
+-		job->ret = -EINVAL;
+-		return;
+-	}
+-
+-	spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+-	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
++	int ret, i;
++
++	ret = rknpu_iommu_domain_get_and_switch(npu, job->iommu_domain_id);
++	if (ret)
++		return ret;
++
++	spin_lock_irqsave(&npu->irq_lock, flags);
++	if (rknpu_engine(npu)->stopping || npu->soft_reseting) {
++		ret = rknpu_engine(npu)->stopping ? -ENODEV : -EBUSY;
++		spin_unlock_irqrestore(&npu->irq_lock, flags);
++		rknpu_iommu_domain_put(npu);
++		return ret;
++	}
++
++	if (job->args->core_mask == RKNPU_CORE_AUTO_MASK)
++		job->args->core_mask = rknpu_core_mask(rknpu_schedule_core_index(npu));
++	job->use_core_num = hweight32(job->args->core_mask);
++	atomic_set(&job->run_count, job->use_core_num);
++	atomic_set(&job->interrupt_count, job->use_core_num);
++	refcount_inc(&rknpu_request(job)->refs);
++	list_add_tail(&rknpu_request(job)->pending, &rknpu_engine(npu)->pending);
++	for (i = 0; i < npu->config->num_irqs; i++) {
++		struct rknpu_subcore_data *core = &npu->subcore_datas[i];
++
+ 		if (job->args->core_mask & rknpu_core_mask(i)) {
+-			subcore_data = &rknpu_dev->subcore_datas[i];
+-			list_add_tail(&job->head[i], &subcore_data->todo_list);
+-			subcore_data->task_num += rknpu_get_task_number(job, i);
+-		}
+-	}
+-	spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+-
+-	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
+-		if (job->args->core_mask & rknpu_core_mask(i))
+-			rknpu_job_next(rknpu_dev, i);
+-	}
+-}
+-
+-static void rknpu_job_abort(struct rknpu_job *job)
+-{
+-	struct rknpu_device *rknpu_dev = job->rknpu_dev;
+-	struct rknpu_subcore_data *subcore_data = NULL;
+-	unsigned long flags;
+-	int i = 0;
+-
+-	rknpu_iommu_domain_put(rknpu_dev);
+-
+-	msleep(100);
+-
+-	spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+-	for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
+-		if (job->args->core_mask & rknpu_core_mask(i)) {
+-			subcore_data = &rknpu_dev->subcore_datas[i];
+-			if (job == subcore_data->job && !job->irq_entry[i]) {
+-				subcore_data->job = NULL;
+-				subcore_data->task_num -=
+-					rknpu_get_task_number(job, i);
+-			}
+-		}
+-	}
+-	spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+-
+-	if (job->ret == -ETIMEDOUT) {
+-		LOG_ERROR("job timeout, flags: %#x:\n", job->flags);
+-		for (i = 0; i < rknpu_dev->config->num_irqs; i++) {
+-			if (job->args->core_mask & rknpu_core_mask(i)) {
+-				void __iomem *rknpu_core_base =
+-					rknpu_dev->base[i];
+-				LOG_ERROR(
+-					"\tcore %d irq status: %#x, raw status: %#x, require mask: %#x, task counter: %#x, elapsed time: %lldus\n",
+-					i, REG_READ(RKNPU_OFFSET_INT_STATUS),
+-					REG_READ(RKNPU_OFFSET_INT_RAW_STATUS),
+-					job->int_mask[i],
+-					(REG_READ(
+-						 rknpu_dev->config
+-							 ->pc_task_status_offset) &
+-					 rknpu_dev->config->pc_task_number_mask),
+-					ktime_us_delta(ktime_get(),
+-						       job->timestamp));
+-			}
+-		}
+-		rknpu_soft_reset(rknpu_dev);
+-	} else {
+-		LOG_ERROR(
+-			"job abort, flags: %#x, ret: %d, elapsed time: %lldus\n",
+-			job->flags, job->ret,
+-			ktime_us_delta(ktime_get(), job->timestamp));
+-	}
+-
+-	rknpu_job_cleanup(job);
++			list_add_tail(&job->head[i], &core->todo_list);
++			core->task_num += rknpu_get_task_number(job, i);
++			rknpu_job_next(npu, i);
++		}
++	}
++	rknpu_arm_deadline(npu);
++	spin_unlock_irqrestore(&npu->irq_lock, flags);
++	return 0;
+ }
+ 
+ static inline uint32_t rknpu_fuzz_status(uint32_t status)
+@@ -644,144 +515,251 @@
+ 	return fuzz_status;
+ }
+ 
++static inline irqreturn_t rknpu_irq_active(void *data, int i)
++{
++	struct rknpu_device *npu = data;
++	void __iomem *rknpu_core_base = npu->base[i];
++	struct rknpu_job *job = NULL;
++	irqreturn_t result = IRQ_NONE;
++	unsigned long flags;
++	bool complete = false;
++	u32 status;
++
++	spin_lock_irqsave(&npu->irq_lock, flags);
++	if (npu->soft_reseting || rknpu_engine(npu)->stopping)
++		goto out;
++
++	status = REG_READ(RKNPU_OFFSET_INT_STATUS);
++	if (!status)
++		goto out;
++	result = IRQ_HANDLED;
++	job = npu->subcore_datas[i].job;
++	if (!job || !rknpu_request(job)->deadline) {
++		REG_WRITE(RKNPU_INT_CLEAR, RKNPU_OFFSET_INT_CLEAR);
++		goto out;
++	}
++	job->int_status[i] = status;
++	if (rknpu_fuzz_status(status) != job->int_mask[i]) {
++		LOG_ERROR("core %d unexpected IRQ %#x, raw %#x, mask %#x, counter %#x\n",
++			  i, status, REG_READ(RKNPU_OFFSET_INT_RAW_STATUS),
++			  job->int_mask[i], REG_READ(npu->config->pc_task_status_offset) &
++			  npu->config->pc_task_number_mask);
++		REG_WRITE(RKNPU_INT_CLEAR, RKNPU_OFFSET_INT_CLEAR);
++		goto out;
++	}
++	REG_WRITE(RKNPU_INT_CLEAR, RKNPU_OFFSET_INT_CLEAR);
++	complete = rknpu_job_done(job, i);
++	rknpu_job_next(npu, i);
++	rknpu_arm_deadline(npu);
++out:
++	spin_unlock_irqrestore(&npu->irq_lock, flags);
++	if (complete)
++		rknpu_job_complete(job, 0);
++	return result;
++}
++
+ static inline irqreturn_t rknpu_irq_handler(int irq, void *data, int core_index)
+ {
+-	struct rknpu_device *rknpu_dev = data;
+-	void __iomem *rknpu_core_base = rknpu_dev->base[core_index];
+-	struct rknpu_subcore_data *subcore_data = NULL;
+-	struct rknpu_job *job = NULL;
+-	uint32_t status = 0;
++	struct rknpu_device *npu = data;
++	irqreturn_t ret;
++
++	/* The same SPI also signals MMU faults. Do not wake a suspended NPU
++	 * from interrupt context or acknowledge another device's interrupt.
++	 */
++	if (pm_runtime_get_if_in_use(npu->dev) <= 0)
++		return IRQ_NONE;
++	ret = rknpu_irq_active(data, core_index);
++	pm_runtime_put(npu->dev);
++	return ret;
++}
++
++irqreturn_t rknpu_core0_irq_handler(int irq, void *data)
++{
++	return rknpu_irq_handler(irq, data, 0);
++}
++
++irqreturn_t rknpu_core1_irq_handler(int irq, void *data)
++{
++	return rknpu_irq_handler(irq, data, 1);
++}
++
++irqreturn_t rknpu_core2_irq_handler(int irq, void *data)
++{
++	return rknpu_irq_handler(irq, data, 2);
++}
++
++enum rknpu_recovery {
++	RKNPU_DEADLINE,
++	RKNPU_MANUAL,
++	RKNPU_REMOVE,
++};
++
++/* The four reset controls affect both cores. Reject new dispatches before
++ * leaving irq_lock, and keep power and the current IOMMU domain stable until
++ * reset and translation restore have both completed. No spinlock spans reset.
++ */
++static int rknpu_recover(struct rknpu_device *npu, enum rknpu_recovery why)
++{
++	struct rknpu_request *request, *next;
+ 	unsigned long flags;
+-
+-	subcore_data = &rknpu_dev->subcore_datas[core_index];
+-
+-	spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+-	job = subcore_data->job;
+-	if (!job) {
+-		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+-		REG_WRITE(RKNPU_INT_CLEAR, RKNPU_OFFSET_INT_CLEAR);
+-		rknpu_job_next(rknpu_dev, core_index);
+-		return IRQ_HANDLED;
+-	}
+-	job->irq_entry[core_index] = true;
+-	spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+-
+-	status = REG_READ(RKNPU_OFFSET_INT_STATUS);
+-
+-	job->int_status[core_index] = status;
+-
+-	if (rknpu_fuzz_status(status) != job->int_mask[core_index]) {
+-		LOG_ERROR(
+-			"invalid irq status: %#x, raw status: %#x, require mask: %#x, task counter: %#x\n",
+-			status, REG_READ(RKNPU_OFFSET_INT_RAW_STATUS),
+-			job->int_mask[core_index],
+-			(REG_READ(rknpu_dev->config->pc_task_status_offset) &
+-			 rknpu_dev->config->pc_task_number_mask));
+-		REG_WRITE(RKNPU_INT_CLEAR, RKNPU_OFFSET_INT_CLEAR);
+-		return IRQ_HANDLED;
+-	}
+-
+-	REG_WRITE(RKNPU_INT_CLEAR, RKNPU_OFFSET_INT_CLEAR);
+-
+-	rknpu_job_done(job, 0, core_index);
+-
+-	return IRQ_HANDLED;
+-}
+-
+-irqreturn_t rknpu_core0_irq_handler(int irq, void *data)
+-{
+-	return rknpu_irq_handler(irq, data, 0);
+-}
+-
+-irqreturn_t rknpu_core1_irq_handler(int irq, void *data)
+-{
+-	return rknpu_irq_handler(irq, data, 1);
+-}
+-
+-irqreturn_t rknpu_core2_irq_handler(int irq, void *data)
+-{
+-	return rknpu_irq_handler(irq, data, 2);
+-}
+-
+-static void rknpu_job_timeout_clean(struct rknpu_device *rknpu_dev,
+-				    int core_mask)
+-{
+-	struct rknpu_job *job = NULL;
++	ktime_t now, due;
++	LIST_HEAD(retired);
++	int i, ret = 0;
++
++	mutex_lock(&npu->reset_lock);
++	mutex_lock(&npu->power_lock);
++	spin_lock_irqsave(&npu->irq_lock, flags);
++	if (rknpu_engine(npu)->stopping && why != RKNPU_REMOVE) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++	if (why == RKNPU_REMOVE && list_empty(&rknpu_engine(npu)->pending))
++		goto unlock;
++	now = ktime_get();
++	if (why == RKNPU_DEADLINE) {
++		rknpu_engine(npu)->deadline = 0;
++		due = rknpu_earliest_deadline(npu);
++		if (!due || (now < due && !npu->soft_reseting)) {
++			rknpu_arm_deadline(npu);
++			goto unlock;
++		}
++	}
++	if (atomic_read(&npu->power_refcount) <= 0) {
++		ret = -EHOSTDOWN;
++		goto unlock;
++	}
++	if (!npu->soft_reseting) {
++		/* Prevent a late IRQ being attributed to the next owner. */
++		for (i = 0; i < npu->config->num_irqs; i++) {
++			void __iomem *rknpu_core_base = npu->base[i];
++
++			if (!npu->subcore_datas[i].job)
++				continue;
++			REG_WRITE(0, RKNPU_OFFSET_INT_MASK);
++			REG_WRITE(RKNPU_INT_CLEAR, RKNPU_OFFSET_INT_CLEAR);
++		}
++		if (why == RKNPU_DEADLINE)
++			dev_err_ratelimited(npu->dev, "hardware deadline expired, resetting NPU\n");
++	}
++	npu->soft_reseting = true;
++	spin_unlock_irqrestore(&npu->irq_lock, flags);
++
++	mutex_lock(&npu->domain_lock);
++	ret = rknpu_reset_hw(npu, why == RKNPU_REMOVE);
++	mutex_unlock(&npu->domain_lock);
++	spin_lock_irqsave(&npu->irq_lock, flags);
++	if (ret) {
++		/* Never release the last GEM reference or signal a fence if the
++		 * failed reset left the bus master in an unknown state.
++		 */
++		if (!rknpu_engine(npu)->stopping && !list_empty(&rknpu_engine(npu)->pending))
++			mod_delayed_work(npu->power_off_wq, &rknpu_engine(npu)->timeout,
++					 msecs_to_jiffies(500));
++		goto unlock;
++	}
++	for (i = 0; i < npu->config->num_irqs; i++) {
++		struct rknpu_subcore_data *core = &npu->subcore_datas[i];
++
++		core->job = NULL;
++		core->task_num = 0;
++		INIT_LIST_HEAD(&core->todo_list);
++	}
++	list_splice_init(&rknpu_engine(npu)->pending, &retired);
++	rknpu_engine(npu)->deadline = 0;
++	npu->soft_reseting = false;
++unlock:
++	spin_unlock_irqrestore(&npu->irq_lock, flags);
++	mutex_unlock(&npu->power_lock);
++	mutex_unlock(&npu->reset_lock);
++
++	list_for_each_entry_safe(request, next, &retired, pending) {
++		struct rknpu_job *job = &request->job;
++		int status = -ECANCELED;
++
++		list_del_init(&request->pending);
++		if (why == RKNPU_REMOVE)
++			status = -ENODEV;
++		else if (why == RKNPU_DEADLINE && request->deadline &&
++			 request->deadline <= now)
++			status = -ETIMEDOUT;
++		rknpu_job_complete(job, status);
++	}
++	return ret;
++}
++
++static void rknpu_deadline_work(struct work_struct *work)
++{
++	struct rknpu_engine *engine = container_of(to_delayed_work(work),
++						    struct rknpu_engine, timeout);
++	struct rknpu_device *npu = &engine->device;
++
++	rknpu_recover(npu, RKNPU_DEADLINE);
++}
++
++int rknpu_soft_reset(struct rknpu_device *npu)
++{
++	if (READ_ONCE(npu->bypass_soft_reset))
++		return -EPERM;
++	return rknpu_recover(npu, RKNPU_MANUAL);
++}
++
++void rknpu_job_init(struct rknpu_device *npu)
++{
++	INIT_LIST_HEAD(&rknpu_engine(npu)->pending);
++	INIT_DELAYED_WORK(&rknpu_engine(npu)->timeout, rknpu_deadline_work);
++}
++
++int rknpu_job_shutdown(struct rknpu_device *npu)
++{
+ 	unsigned long flags;
+-	struct rknpu_subcore_data *subcore_data = NULL;
+-	int num_irqs = rknpu_dev->config->num_irqs;
+-	int i = 0, j = 0;
+-
+-	for (i = 0; i < num_irqs; i++) {
+-		if (!(core_mask & rknpu_core_mask(i)))
+-			continue;
+-
+-		subcore_data = &rknpu_dev->subcore_datas[i];
+-		job = subcore_data->job;
+-		if (!job ||
+-		    ktime_us_delta(ktime_get(), job->timestamp) <
+-			    job->args->timeout)
+-			continue;
+-
+-		rknpu_soft_reset(rknpu_dev);
+-
+-		/*
+-		 * A multi-core job may be referenced by multiple cores'
+-		 * subcore_data->job slot and/or still linked on their
+-		 * todo_list via job->head[j]. Clear / unlink from ALL
+-		 * cores under irq_lock before scheduling the cleanup
+-		 * work, otherwise a later rknpu_job_next() or IRQ on a
+-		 * peer core could dereference freed memory (UAF).
+-		 */
+-		spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+-		for (j = 0; j < num_irqs; j++) {
+-			struct rknpu_subcore_data *sd =
+-				&rknpu_dev->subcore_datas[j];
+-
+-			if (sd->job == job)
+-				sd->job = NULL;
+-			if (!list_empty(&job->head[j]))
+-				list_del_init(&job->head[j]);
+-		}
+-		spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+-
+-		schedule_work(&job->cleanup_work);
+-
+-		/* Drain remaining queued jobs on this core's todo_list. */
+-		do {
+-			spin_lock_irqsave(&rknpu_dev->irq_lock, flags);
+-
+-			if (!list_empty(&subcore_data->todo_list)) {
+-				job = list_first_entry(
+-					&subcore_data->todo_list,
+-					struct rknpu_job, head[i]);
+-				/*
+-				 * Same care for queued multi-core jobs:
+-				 * unlink from every core's todo_list.
+-				 */
+-				for (j = 0; j < num_irqs; j++) {
+-					if (!list_empty(&job->head[j]))
+-						list_del_init(&job->head[j]);
+-				}
+-			} else {
+-				job = NULL;
+-			}
+-
+-			spin_unlock_irqrestore(&rknpu_dev->irq_lock, flags);
+-
+-			if (job)
+-				schedule_work(&job->cleanup_work);
+-		} while (job);
+-	}
+-}
++	int i, ret;
++
++	spin_lock_irqsave(&npu->irq_lock, flags);
++	WRITE_ONCE(rknpu_engine(npu)->stopping, true);
++	spin_unlock_irqrestore(&npu->irq_lock, flags);
++	cancel_delayed_work_sync(&rknpu_engine(npu)->timeout);
++	/* The MMU shares these SPIs. Drain our handler, never disable the line. */
++	for (i = 0; i < npu->config->num_irqs; i++) {
++		int irq = platform_get_irq(to_platform_device(npu->dev), i);
++
++		if (irq >= 0)
++			synchronize_irq(irq);
++	}
++	for (i = 0; i < 3; i++) {
++		ret = rknpu_recover(npu, RKNPU_REMOVE);
++		if (!ret)
++			break;
++		msleep(100);
++	}
++	flush_workqueue(npu->power_off_wq);
++	return ret;
++}
++
++#ifdef CONFIG_ROCKCHIP_RKNPU_FENCE
++static int rknpu_wait_input_fence(struct dma_fence *fence, u32 timeout_ms)
++{
++	long waited;
++	int status;
++
++	waited = dma_fence_wait_timeout(fence, true, msecs_to_jiffies(timeout_ms));
++	if (waited <= 0)
++		return waited ?: -ETIMEDOUT;
++	status = dma_fence_get_status(fence);
++	return status < 0 ? status : 0;
++}
++#endif
+ 
+ static int rknpu_submit(struct rknpu_device *rknpu_dev,
+ 			struct rknpu_submit *args)
+ {
+ 	struct rknpu_job *job = NULL;
+-	int ret = -EINVAL;
+-
+-	if (args->task_number == 0) {
++	struct file *file = NULL;
++	int fd = -1, ret;
++
++	if (!args->task_obj_addr || !(args->flags & RKNPU_JOB_PC))
++		return -EINVAL;
++
++	if (!args->task_number) {
+ 		LOG_ERROR("invalid rknpu task number!\n");
+ 		return -EINVAL;
+ 	}
+@@ -806,33 +784,30 @@
+ 		if (!in_fence) {
+ 			LOG_ERROR("invalid fence in fd, fd: %d\n",
+ 				  args->fence_fd);
+-			rknpu_job_free(job);
++			rknpu_job_put(job, false);
+ 			return -EINVAL;
+ 		}
+ 		args->fence_fd = -1;
+ 
+ 		/*
+-		 * Wait if the fence is from a foreign context, or if the fence
+-		 * array contains any fence from a foreign context.
++		 * The two independent hardware queues can complete out of
++		 * order even for the same RKNN fence context. Honor the
++		 * explicit dependency before either core consumes the buffer.
+ 		 */
+-		ret = 0;
+-		if (!dma_fence_match_context(in_fence,
+-					     rknpu_dev->fence_ctx->context))
+-			ret = dma_fence_wait_timeout(in_fence, true,
+-						     args->timeout);
++		ret = rknpu_wait_input_fence(in_fence, args->timeout);
+ 		dma_fence_put(in_fence);
+ 		if (ret < 0) {
+ 			if (ret != -ERESTARTSYS)
+ 				LOG_ERROR("Error (%d) waiting for fence!\n",
+ 					  ret);
+ 
+-			rknpu_job_free(job);
++			rknpu_job_put(job, false);
+ 			return ret;
+ 		}
+ #else
+ 		LOG_ERROR(
+ 			"failed to use rknpu fence, please enable rknpu fence config!\n");
+-		rknpu_job_free(job);
++		rknpu_job_put(job, false);
+ 		return -EINVAL;
+ #endif
+ 	}
+@@ -840,42 +815,37 @@
+ 	if (args->flags & RKNPU_JOB_FENCE_OUT) {
+ #ifdef CONFIG_ROCKCHIP_RKNPU_FENCE
+ 		ret = rknpu_fence_alloc(job);
++		if (ret)
++			goto out;
++		fd = rknpu_fence_get_fd(job, &file);
++		if (fd < 0) {
++			ret = fd;
++			goto out;
++		}
++#else
++		ret = -EINVAL;
++		goto out;
++#endif
++	}
++
++	ret = rknpu_job_schedule(job);
++	if (!ret && !(args->flags & RKNPU_JOB_NONBLOCK))
++		ret = rknpu_job_wait(job, args);
++	/* A failed DRM ioctl never copies out the new descriptor. Reserve
++	 * first, then install only on success. No other thread can see an
++	 * unreachable sync_file or reuse the descriptor during rollback.
++	 */
++	if (file) {
+ 		if (ret) {
+-			rknpu_job_free(job);
+-			return ret;
+-		}
+-		job->args->fence_fd = rknpu_fence_get_fd(job);
+-		args->fence_fd = job->args->fence_fd;
+-#else
+-		LOG_ERROR(
+-			"failed to use rknpu fence, please enable rknpu fence config!\n");
+-		rknpu_job_free(job);
+-		return -EINVAL;
+-#endif
+-	}
+-
+-	if (args->flags & RKNPU_JOB_NONBLOCK) {
+-		job->flags |= RKNPU_JOB_ASYNC;
+-		rknpu_job_timeout_clean(rknpu_dev, job->args->core_mask);
+-		rknpu_job_schedule(job);
+-		ret = job->ret;
+-		if (ret) {
+-			rknpu_job_abort(job);
+-			return ret;
+-		}
+-	} else {
+-		rknpu_job_schedule(job);
+-		if (args->flags & RKNPU_JOB_PC)
+-			job->ret = rknpu_job_wait(job);
+-
+-		args->task_counter = job->args->task_counter;
+-		ret = job->ret;
+-		if (!ret)
+-			rknpu_job_cleanup(job);
+-		else
+-			rknpu_job_abort(job);
+-	}
+-
++			put_unused_fd(fd);
++			fput(file);
++		} else {
++			fd_install(fd, file);
++			args->fence_fd = fd;
++		}
++	}
++out:
++	rknpu_job_put(job, false);
+ 	return ret;
+ }
+ 
+--- a/src/rknpu_debugger.c
++++ b/src/rknpu_debugger.c
+@@ -95,6 +95,7 @@
+ 	struct rknpu_device *rknpu_dev =
+ 		container_of(debugger, struct rknpu_device, debugger);
+ 	char buf[8];
++	int ret;
+ 
+ 	if (len == 0 || len >= sizeof(buf))
+ 		return -EINVAL;
+@@ -104,24 +105,27 @@
+ 	if (buf[len - 1] == '\n')
+ 		buf[len - 1] = '\0';
+ 
+-	if (strcmp(buf, "on") == 0) {
+-		atomic_inc(&rknpu_dev->cmdline_power_refcount);
+-		rknpu_power_get(rknpu_dev);
+-		LOG_INFO("rknpu power is on!");
+-	} else if (strcmp(buf, "off") == 0) {
+-		if (atomic_read(&rknpu_dev->power_refcount) > 0 &&
+-		    atomic_dec_if_positive(
+-			    &rknpu_dev->cmdline_power_refcount) >= 0) {
+-			atomic_sub(
+-				atomic_read(&rknpu_dev->cmdline_power_refcount),
+-				&rknpu_dev->power_refcount);
+-			atomic_set(&rknpu_dev->cmdline_power_refcount, 0);
+-			rknpu_power_put(rknpu_dev);
++	/* A boolean debug hold is independent of ioctl and worker references.
++	 * Never publish it on a failed get and never subtract another user's
++	 * count from the shared reference counter.
++	 */
++	if (!strcmp(buf, "on")) {
++		ret = rknpu_power_get(rknpu_dev);
++		if (ret)
++			return ret;
++		if (atomic_xchg(&rknpu_dev->cmdline_power_refcount, 1)) {
++			ret = rknpu_power_put(rknpu_dev);
++			if (ret)
++				return ret;
+ 		}
+-		if (atomic_read(&rknpu_dev->power_refcount) <= 0)
+-			LOG_INFO("rknpu power is off!");
++	} else if (!strcmp(buf, "off")) {
++		if (atomic_xchg(&rknpu_dev->cmdline_power_refcount, 0)) {
++			ret = rknpu_power_put(rknpu_dev);
++			if (ret)
++				return ret;
++		}
+ 	} else {
+-		LOG_ERROR("rknpu power node params is invalid!");
++		return -EINVAL;
+ 	}
+ 
+ 	return len;
+@@ -134,7 +138,7 @@
+ 	struct rknpu_device *rknpu_dev =
+ 		container_of(debugger, struct rknpu_device, debugger);
+ 
+-	seq_printf(m, "%lu\n", rknpu_dev->power_put_delay);
++	seq_printf(m, "%lu\n", READ_ONCE(rknpu_dev->power_put_delay));
+ 
+ 	return 0;
+ }
+@@ -166,10 +170,10 @@
+ 		return -EFAULT;
+ 	}
+ 
+-	rknpu_dev->power_put_delay = power_put_delay;
+-
+-	LOG_INFO("set rknpu power put delay time %lums\n",
+-		 rknpu_dev->power_put_delay);
++	/* msecs_to_jiffies() accepts an unsigned int. */
++	if (power_put_delay > UINT_MAX)
++		return -ERANGE;
++	WRITE_ONCE(rknpu_dev->power_put_delay, power_put_delay);
+ 
+ 	return len;
+ }
+@@ -181,12 +185,15 @@
+ 	struct rknpu_device *rknpu_dev =
+ 		container_of(debugger, struct rknpu_device, debugger);
+ 	unsigned long current_freq = 0;
+-
+-	rknpu_power_get(rknpu_dev);
+-
++	int ret;
++
++	ret = rknpu_power_get(rknpu_dev);
++	if (ret)
++		return ret;
+ 	current_freq = clk_get_rate(rknpu_dev->clks[0].clk);
+-
+-	rknpu_power_put(rknpu_dev);
++	ret = rknpu_power_put(rknpu_dev);
++	if (ret)
++		return ret;
+ 
+ 	seq_printf(m, "%lu\n", current_freq);
+ 
+@@ -224,17 +231,29 @@
+ 	if (!rknpu_dev->devfreq)
+ 		return -EFAULT;
+ 
+-	rknpu_power_get(rknpu_dev);
+-
++	ret = rknpu_power_get(rknpu_dev);
++	if (ret)
++		return ret;
+ 	current_freq = clk_get_rate(rknpu_dev->clks[0].clk);
+ 	if (freq != current_freq) {
++		unsigned long previous;
++
++		mutex_lock(&rknpu_dev->devfreq->lock);
++		previous = rknpu_dev->ondemand_freq;
+ 		rknpu_dev->ondemand_freq = freq;
+-		mutex_lock(&rknpu_dev->devfreq->lock);
+-		update_devfreq(rknpu_dev->devfreq);
++		ret = update_devfreq(rknpu_dev->devfreq);
++		if (ret)
++			rknpu_dev->ondemand_freq = previous;
+ 		mutex_unlock(&rknpu_dev->devfreq->lock);
+ 	}
+ 
+-	rknpu_power_put(rknpu_dev);
++	if (ret) {
++		rknpu_power_put(rknpu_dev);
++		return ret;
++	}
++	ret = rknpu_power_put(rknpu_dev);
++	if (ret)
++		return ret;
+ 
+ 	return len;
+ }
+@@ -268,7 +287,7 @@
+ 	struct rknpu_device *rknpu_dev =
+ 		container_of(debugger, struct rknpu_device, debugger);
+ 
+-	if (!rknpu_dev->bypass_soft_reset)
++	if (!READ_ONCE(rknpu_dev->bypass_soft_reset))
+ 		seq_puts(m, "on\n");
+ 	else
+ 		seq_puts(m, "off\n");
+@@ -285,6 +304,7 @@
+ 	struct rknpu_device *rknpu_dev =
+ 		container_of(debugger, struct rknpu_device, debugger);
+ 	char buf[8];
++	int ret;
+ 
+ 	if (len == 0 || len >= sizeof(buf))
+ 		return -EINVAL;
+@@ -294,13 +314,25 @@
+ 	if (buf[len - 1] == '\n')
+ 		buf[len - 1] = '\0';
+ 
+-	if (strcmp(buf, "1") == 0 &&
+-	    atomic_read(&rknpu_dev->power_refcount) > 0)
+-		rknpu_soft_reset(rknpu_dev);
+-	else if (strcmp(buf, "on") == 0)
+-		rknpu_dev->bypass_soft_reset = 0;
+-	else if (strcmp(buf, "off") == 0)
+-		rknpu_dev->bypass_soft_reset = 1;
++	if (!strcmp(buf, "1")) {
++		int release;
++
++		if (atomic_read(&rknpu_dev->power_refcount) <= 0)
++			return -EHOSTDOWN;
++		ret = rknpu_power_get(rknpu_dev);
++		if (ret)
++			return ret;
++		ret = rknpu_soft_reset(rknpu_dev);
++		release = rknpu_power_put(rknpu_dev);
++		if (ret || release)
++			return ret ? ret : release;
++	} else if (!strcmp(buf, "on")) {
++		WRITE_ONCE(rknpu_dev->bypass_soft_reset, 0);
++	} else if (!strcmp(buf, "off")) {
++		WRITE_ONCE(rknpu_dev->bypass_soft_reset, 1);
++	} else {
++		return -EINVAL;
++	}
+ 
+ 	return len;
+ }
+--- a/src/rknpu_gem.c
++++ b/src/rknpu_gem.c
+@@ -1220,11 +1220,22 @@
+ 
+ void rknpu_gem_free_object(struct drm_gem_object *obj)
+ {
+-	struct rknpu_device *rknpu_dev = obj->dev->dev_private;
+-
+-	rknpu_power_get(rknpu_dev);
++	struct drm_device *drm = obj->dev;
++	struct rknpu_device *npu = drm->dev_private;
++	int idx, ret = -ENODEV;
++	bool entered;
++
++	/* Unplug drains these sections before the platform releases clocks,
++	 * domains and workers. A late close only releases the DMA allocation.
++	 */
++	entered = drm_dev_enter(drm, &idx);
++	if (entered && !READ_ONCE(rknpu_engine(npu)->stopping))
++		ret = rknpu_power_get(npu);
+ 	rknpu_gem_object_destroy(to_rknpu_obj(obj));
+-	rknpu_power_put_delay(rknpu_dev);
++	if (!ret)
++		rknpu_power_put_delay(npu);
++	if (entered)
++		drm_dev_exit(idx);
+ }
+ 
+ int rknpu_gem_dumb_create(struct drm_file *file_priv, struct drm_device *drm,
+--- a/src/rknpu_fence.c
++++ b/src/rknpu_fence.c
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/slab.h>
+ #include <linux/file.h>
++#include <linux/module.h>
+ #include <linux/dma-fence.h>
+ #include <linux/sync_file.h>
+ 
+@@ -19,48 +20,46 @@
+ 	return DRIVER_NAME;
+ }
+ 
++static void rknpu_fence_release(struct dma_fence *fence)
++{
++	dma_fence_free(fence);
++	module_put(THIS_MODULE);
++}
++
+ static const struct dma_fence_ops rknpu_fence_ops = {
++	.release = rknpu_fence_release,
+ 	.get_driver_name = rknpu_fence_get_name,
+ 	.get_timeline_name = rknpu_fence_get_name,
+ };
+ 
+-int rknpu_fence_context_alloc(struct rknpu_device *rknpu_dev)
+-{
+-	struct rknpu_fence_context *fence_ctx = NULL;
+-
+-	fence_ctx =
+-		devm_kzalloc(rknpu_dev->dev, sizeof(*fence_ctx), GFP_KERNEL);
+-	if (!fence_ctx)
+-		return -ENOMEM;
+-
+-	fence_ctx->context = dma_fence_context_alloc(1);
+-	atomic_set(&fence_ctx->seqno, 0);
+-	spin_lock_init(&fence_ctx->spinlock);
+-
+-	rknpu_dev->fence_ctx = fence_ctx;
+-
+-	return 0;
+-}
++struct rknpu_output_fence {
++	struct dma_fence base;
++	spinlock_t lock;
++};
+ 
+ int rknpu_fence_alloc(struct rknpu_job *job)
+ {
+-	struct rknpu_fence_context *fence_ctx = job->rknpu_dev->fence_ctx;
+-	struct dma_fence *fence = NULL;
++	struct rknpu_output_fence *fence;
+ 
+ 	fence = kzalloc(sizeof(*fence), GFP_KERNEL);
+ 	if (!fence)
+ 		return -ENOMEM;
+ 
+-	dma_fence_init(fence, &rknpu_fence_ops, &fence_ctx->spinlock,
+-		       fence_ctx->context,
+-		       (u64)(u32)atomic_inc_return(&fence_ctx->seqno));
++	/* A sync_file can outlive its DRM fd and the devm device state. */
++	__module_get(THIS_MODULE);
++	spin_lock_init(&fence->lock);
++	/* Queue order across cores is not completion order. A shared timeline
++	 * lets SYNC_IOC_MERGE discard a slower in-flight producer as obsolete.
++	 */
++	dma_fence_init(&fence->base, &rknpu_fence_ops, &fence->lock,
++		       dma_fence_context_alloc(1), 1);
+ 
+-	job->fence = fence;
++	job->fence = &fence->base;
+ 
+ 	return 0;
+ }
+ 
+-int rknpu_fence_get_fd(struct rknpu_job *job)
++int rknpu_fence_get_fd(struct rknpu_job *job, struct file **file)
+ {
+ 	struct sync_file *sync_file = NULL;
+ 	int fence_fd = -1;
+@@ -78,7 +77,7 @@
+ 		return -ENOMEM;
+ 	}
+ 
+-	fd_install(fence_fd, sync_file->file);
++	*file = sync_file->file;
+ 
+ 	return fence_fd;
+ }
+--- a/src/include/rknpu_job.h
++++ b/src/include/rknpu_job.h
+@@ -51,6 +51,9 @@
+ 	int iommu_domain_id;
+ };
+ 
++void rknpu_job_init(struct rknpu_device *npu);
++int rknpu_job_shutdown(struct rknpu_device *npu);
++
+ irqreturn_t rknpu_core0_irq_handler(int irq, void *data);
+ irqreturn_t rknpu_core1_irq_handler(int irq, void *data);
+ irqreturn_t rknpu_core2_irq_handler(int irq, void *data);
+--- a/src/include/rknpu_drv.h
++++ b/src/include/rknpu_drv.h
+@@ -178,6 +178,39 @@
+ 	atomic_t iommu_domain_refcount;
+ };
+ 
++/*
++ * The BSP exports devfreq helpers taking struct rknpu_device. Keep the
++ * vendor device, subcore, job and fence context layouts intact. The queue
++ * owns one allocation per device and one per submit, including UAPI args.
++ */
++struct rknpu_engine {
++	struct rknpu_device device;
++	struct delayed_work timeout;
++	struct list_head pending;
++	ktime_t deadline;
++	bool stopping;
++};
++
++struct rknpu_request {
++	struct rknpu_job job;
++	struct rknpu_submit args;
++	struct completion finished;
++	refcount_t refs;
++	struct list_head pending;
++	ktime_t deadline;
++	ktime_t recorded[RKNPU_MAX_CORES];
++};
++
++static inline struct rknpu_engine *rknpu_engine(struct rknpu_device *npu)
++{
++	return container_of(npu, struct rknpu_engine, device);
++}
++
++static inline struct rknpu_request *rknpu_request(struct rknpu_job *job)
++{
++	return container_of(job, struct rknpu_request, job);
++}
++
+ struct rknpu_session {
+ 	struct rknpu_device *rknpu_dev;
+ 	struct list_head list;
+--- a/src/include/rknpu_reset.h
++++ b/src/include/rknpu_reset.h
+@@ -13,6 +13,7 @@
+ 
+ int rknpu_reset_get(struct rknpu_device *rknpu_dev);
+ 
++int rknpu_reset_hw(struct rknpu_device *npu, bool removing);
+ int rknpu_soft_reset(struct rknpu_device *rknpu_dev);
+ 
+ #endif
+--- a/src/include/rknpu_fence.h
++++ b/src/include/rknpu_fence.h
+@@ -17,10 +17,8 @@
+ 	spinlock_t spinlock;
+ };
+ 
+-int rknpu_fence_context_alloc(struct rknpu_device *rknpu_dev);
+-
+ int rknpu_fence_alloc(struct rknpu_job *job);
+ 
+-int rknpu_fence_get_fd(struct rknpu_job *job);
++int rknpu_fence_get_fd(struct rknpu_job *job, struct file **file);
+ 
+ #endif /* __LINUX_RKNPU_FENCE_H_ */

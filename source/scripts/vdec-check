@@ -1,0 +1,137 @@
+#!/usr/bin/python3
+"""On-device RK3576 V4L2 request decode test. Compare every visible NV12 frame."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import resource
+import subprocess
+import sys
+import time
+
+SAMPLES = Path("/usr/share/r76s/samples")
+DMABUF = Path("/usr/local/libexec/r76s/vdec-dmabuf")
+POWER = Path("/sys/bus/platform/devices/27b00100.video-codec/power/runtime_status")
+TAINT = Path("/proc/sys/kernel/tainted")
+DEC = "27b00100.video-codec"
+MMU = "27b00800.iommu"
+FRAME = 640 * 360 * 3 // 2
+COUNT = 12
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def frame_hashes(raw):
+    if len(raw) != COUNT * FRAME:
+        raise ValueError(f"NV12 size {len(raw)}, expected {COUNT} frames of {FRAME} bytes")
+    data = memoryview(raw)
+    return [sha256(data[n:n + FRAME]) for n in range(0, len(raw), FRAME)]
+
+
+def read_irq(lines):
+    counts = {}
+    for line in lines:
+        fields = line.replace(",", " ").split()
+        for name in (DEC, MMU):
+            if name in fields:
+                values = []
+                for value in fields[1:]:
+                    if not value.isdigit():
+                        break
+                    values.append(int(value))
+                if values:
+                    counts[name] = sum(values)
+    if counts.keys() != {DEC, MMU}:
+        raise ValueError("Missing VDPU383 or IOMMU interrupt counters")
+    return counts[DEC], counts[MMU]
+
+
+def irq():
+    return read_irq(Path("/proc/interrupts").read_text().splitlines())
+
+
+def wait_suspended():
+    deadline = time.monotonic() + 3
+    while POWER.read_text().strip() != "suspended":
+        if time.monotonic() >= deadline:
+            raise RuntimeError("VDPU did not reach runtime suspend. Stop other decode jobs first.")
+        time.sleep(.01)
+
+
+def decode(args):
+    proc = subprocess.run(args, stdout=subprocess.PIPE, timeout=15, check=True)
+    return proc.stdout
+
+
+def compare(reference, observed, before, after):
+    if len(reference) != COUNT or len(observed) != COUNT:
+        raise ValueError(f"expected {COUNT} frames, got {len(reference)} reference, {len(observed)} hardware")
+    delta = tuple(a - b for a, b in zip(after, before))
+    bad = [i for i in range(COUNT) if observed[i] != reference[i]]
+    if bad or delta != (COUNT, 0):
+        detail = ""
+        if bad:
+            i = bad[0]
+            detail = f", first reference={reference[i]} hardware={observed[i]}"
+        raise RuntimeError(f"mismatched frames={bad}, decoder/IOMMU IRQ={delta}{detail}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rounds", type=int, default=8, help="rounds per codec (default 8)")
+    parser.add_argument("--suspend", action="store_true", help="wait for runtime suspend before every run")
+    parser.add_argument("--dmabuf", action="store_true", help="also read back DMA-BUF planes using GstVideoMeta")
+    parser.add_argument("--details", action="store_true", help="print per-frame SHA256 values")
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("--rounds must be positive")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    os.environ["GST_DEBUG_NO_COLOR"] = "1"
+    taint = TAINT.read_text().strip()
+    irq()
+    cases = []
+    for codec, ext in (("h264", "h264"), ("h265", "hevc")):
+        sample = SAMPLES / f"sample.{ext}"
+        raw = decode(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-hwaccel", "none",
+                      "-threads", "2", "-i", sample, "-fps_mode", "passthrough", "-pix_fmt", "nv12",
+                      "-f", "rawvideo", "-"])
+        reference = frame_hashes(raw)
+        print(f"{codec} source={sha256(sample.read_bytes())} reference={sha256(raw)}")
+        if args.details:
+            print(codec, "reference", *reference)
+        cases.append((codec, sample, reference))
+    paths = ("NV12", "DMA-BUF") if args.dmabuf else ("NV12",)
+    for index in range(1, args.rounds + 1):
+        for output in paths:
+            for codec, sample, reference in cases:
+                try:
+                    if args.suspend:
+                        wait_suspended()
+                    before = irq()
+                    if output == "DMA-BUF":
+                        raw = decode([DMABUF, codec, sample])
+                    else:
+                        raw = decode(["gst-launch-1.0", "-q", "filesrc", f"location={sample}", "!",
+                                      codec + "parse", "!", f"v4l2sl{codec}dec", "!", "video/x-raw,format=NV12",
+                                      "!", "fdsink", "fd=1", "sync=false"])
+                    after = irq()
+                    observed = raw.decode("ascii").splitlines() if output == "DMA-BUF" else frame_hashes(raw)
+                    if args.details:
+                        print(codec, output, index, *observed, flush=True)
+                    compare(reference, observed, before, after)
+                    if TAINT.read_text().strip() != taint:
+                        raise RuntimeError("Kernel taint changed during test")
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    raise RuntimeError(f"{codec} {output} round {index} {exc}") from exc
+    total = len(paths) * len(cases) * args.rounds * COUNT
+    print(f"PASS H.264 + HEVC, {args.rounds} rounds each, {total}/{total} NV12 frames, "
+          f"{total} decoder IRQ, 0 IOMMU IRQ, suspend={args.suspend}, DMA-BUF={args.dmabuf}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f"FAIL {error}")

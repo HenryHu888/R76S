@@ -1,0 +1,3 @@
+# R76S standalone images mask HA and watchdog-mux. Do not load softdog.
+# If ownership is ever deliberately transferred to mux, release PID 1 first.
+WATCHDOG_MODULE=dw_wdt

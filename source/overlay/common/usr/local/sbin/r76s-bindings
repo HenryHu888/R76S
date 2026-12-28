@@ -1,0 +1,76 @@
+#!/usr/bin/python3
+"""Compare the selected RK3576 device tree with actual Linux driver bindings."""
+from pathlib import Path
+import re
+import sys
+
+def required(profile):
+    if profile not in ("turbo","open","stock","bsp"):
+        raise ValueError("unknown profile")
+    checks={
+        "rockchip,rk3576-pcie":2,"rockchip,rk3576-dw-mshc":2,
+        "rockchip,rk3576-dwcmshc":1,"snps,dwc3":1,"haoyu,hym8563":1,
+        "rockchip,rk3576-dfi":1,"rockchip,rk3576-tsadc":1,"rockchip,rk3576-saradc":1,"snps,dw-wdt":1,
+        "arm,mali-bifrost":1,"rockchip,rk3576-vop":1,"rockchip,rk3576-sai":1,
+        "gpio-keys":1,"gpio-leds":1,"adc-keys":1,
+    }
+    if profile=="bsp":
+        checks.update({"rockchip,rk3576-dw-hdmi":1,"rockchip,rk3576-dmc":1})
+    else:
+        checks.update({"rockchip,rk3576-dw-hdmi-qp":1,"rockchip,rk3576-rng":1})
+    if profile in ("bsp","turbo"):
+        checks.update({"rockchip,rk3576-rknpu":1,"rockchip,rkv-decoder-rk3576":1})
+    else:
+        checks.update({"rockchip,rk3576-rknn-core":2,"rockchip,rk3576-vdec":1})
+    if profile!="stock":
+        checks.update({"rockchip,crypto-v4":1,"rockchip,rga2":2,"rockchip,mpp-service":1,
+                       "rockchip,rkv-encoder-rk3576-core":2,"rockchip,rkv-jpeg-decoder-v1":1,
+                       "rockchip,rkv-jpeg-encoder-v1":1,"rockchip,iep-v2":1,"rockchip,vdpp-rk3576":1})
+    return checks
+
+def scan(path):
+    matches={}
+    for bus in ("platform","i2c"):
+        for device in (path/bus/"devices").glob("*"):
+            node=device/"of_node"
+            try:
+                names=(node/"compatible").read_bytes().rstrip(b"\0").decode("ascii").split("\0")
+                source=node.resolve(strict=True)
+            except (OSError,UnicodeError):
+                continue
+            driver=device/"driver"
+            for name in names:
+                drivers=matches.setdefault(name,{}).setdefault(source,set())
+                if driver.is_symlink() and driver.is_dir():
+                    drivers.add(driver.resolve().name)
+    return matches
+
+def check(profile, devices):
+    failures=[]
+    for name, expected in required(profile).items():
+        found=devices.get(name,{})
+        count=sum(bool(drivers) for drivers in found.values())
+        details=", ".join(f"{node.name}={'+'.join(sorted(drivers)) or 'unbound'}"
+                          for node,drivers in sorted(found.items()))
+        ok=count==expected and len(found)==expected
+        if not ok:
+            failures.append(name)
+        print(f"[{'OK' if ok else 'FAIL'}] {name} {count}/{expected} {details}")
+    return failures
+
+def main():
+    ids=Path("/proc/device-tree/compatible").read_bytes().split(b"\0")
+    if not (b"rockchip,rk3576" in ids and set(ids)&{b"friendlyarm,nanopi-r76s",b"friendlyelec,nanopi-r76s"}):
+        raise ValueError("R76S required")
+    profile=re.search(r"\br76s\.profile=(\w+)",Path("/proc/cmdline").read_text())
+    if not profile:
+        raise ValueError("no profile in kernel command line")
+    failures=check(profile[1],scan(Path("/sys/bus")))
+    if failures:
+        print("Inspect deferred probes and boot log:",", ".join(failures))
+    return int(bool(failures))
+if __name__=="__main__":
+    try:
+        sys.exit(main())
+    except (ValueError,OSError) as exc:
+        raise SystemExit(f"Stopped: {exc}")

@@ -1,0 +1,28 @@
+Description: Respect Debian libonnx's static schema registration
+ Debian's system-onnx.patch drops __ONNX_DISABLE_STATIC_REGISTRATION.
+ Loading the same operators twice emits 567 errors at session startup.
+ Retain ORT's own contrib and custom registrations.
+Forwarded: no
+Author: R76S local builds <r76s@localhost>
+
+--- a/onnxruntime/core/session/environment.cc
++++ b/onnxruntime/core/session/environment.cc
+@@ -244,11 +244,15 @@
+ #ifdef USE_DML
+       dml::RegisterDmlSchemas();
+ #endif
+-      RegisterOnnxOperatorSetSchema();
++      // Debian links against the shared libonnx. It has already registered
++      // the built-in schemas unless static registration is disabled.
++      if (ONNX_NAMESPACE::IsOnnxStaticRegistrationDisabled()) {
++        RegisterOnnxOperatorSetSchema();
+ 
+ #ifndef DISABLE_ML_OPS
+-      RegisterOnnxMLOperatorSetSchema();
+-#endif
++        RegisterOnnxMLOperatorSetSchema();
++#endif
++      }
+ 
+ #if defined(ENABLE_TRAINING_OPS)
+       RegisterOnnxTrainingOperatorSetSchema();

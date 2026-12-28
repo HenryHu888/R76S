@@ -1,0 +1,12 @@
+[Unit]
+Description=Keep LAN DHCP active when the cable is connected after boot
+After=networking.service
+Before=network-online.target pve-cluster.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/r76s/lan-lease
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

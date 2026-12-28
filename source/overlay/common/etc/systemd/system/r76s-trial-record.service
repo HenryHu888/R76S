@@ -1,0 +1,26 @@
+[Unit]
+Description=Capture the early kernel ring on a manual R76S trial
+DefaultDependencies=no
+ConditionKernelCommandLine=r76s.trial
+ConditionPathExists=!/etc/r76s/preferred-profile
+After=systemd-remount-fs.service
+Before=systemd-udev-trigger.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=simple
+LogsDirectory=r76s-trials
+LogsDirectoryMode=0700
+ExecStart=/usr/local/libexec/r76s/trial-record
+StandardOutput=null
+StandardError=kmsg
+CapabilityBoundingSet=CAP_SYSLOG
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateNetwork=yes
+UMask=0077
+TimeoutStopSec=3s
+
+[Install]
+WantedBy=sysinit.target

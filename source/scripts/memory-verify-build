@@ -1,0 +1,43 @@
+#!/bin/bash
+# No additional runtime packages or third-party build inputs.
+set -euo pipefail
+cd /repo
+dir=/build/r13-onnx/memory-verify
+mkdir -p "$dir"
+exec 8>"$dir/.lock"
+flock -n 8 || { echo 'Memory verifier build already running' >&2; exit 1; }
+[[ $(dpkg --print-architecture) == arm64 ]]
+work=$(mktemp -d "$dir/.build.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+extra=()
+target=$dir/stage
+if (($#)); then
+    [[ $# == 2 && $1 == --lab && $2 == "$dir"/.test.*/lab && ! -e $2 ]]
+    [[ $(realpath -e "${2%/*}") == "${2%/*}" ]]
+    target=$2
+    extra=(-DR76S_LAB)
+fi
+mkdir "$work/out"
+export TMPDIR=$work
+cc -std=gnu11 -Wall -Wextra -Werror -Wformat=2 -O3 -fno-tree-vectorize \
+    -fno-tree-loop-distribute-patterns -D_FORTIFY_SOURCE=3 -fstack-protector-strong \
+    -fstack-clash-protection -fPIE -pie -mbranch-protection=standard -pthread \
+    -march=armv8-a -mtune=cortex-a72.cortex-a53 -Wl,-z,relro,-z,now -s \
+    "${extra[@]}" build/r76s-memory-verify/worker.c -o "$work/out/memory-verify-run"
+if ((${#extra[@]})); then
+    install -m755 "$work/out/memory-verify-run" "$target"
+    echo 'Built fault-injection test helper outside production stage'
+    exit 0
+fi
+if grep -aq R76S_TEST_CORRUPT "$work/out/memory-verify-run"; then
+    echo 'Refusing to stage fault-injection build' >&2
+    exit 1
+fi
+install -m755 scripts/memory-verify "$work/out/r76s-memory-verify"
+sha256sum build/r76s-memory-verify/* scripts/memory-verify scripts/memory-verify-build >"$work/out/INPUTS.sha256"
+(cd "$work/out"; sha256sum memory-verify-run r76s-memory-verify INPUTS.sha256 >SHA256SUMS; sha256sum -c --strict SHA256SUMS)
+if [[ -d $target ]]; then
+    mv "$target" "$dir/previous-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+fi
+mv "$work/out" "$target"
+echo 'PASS R76S NEON streaming and memory checker'

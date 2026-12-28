@@ -1,0 +1,43 @@
+#!/bin/bash
+set -euo pipefail
+cd /build/rootfs
+if [[ ! -e base/etc/debian_version ]]; then
+    debootstrap --arch=arm64 --variant=minbase --include=ca-certificates,apt-utils,debconf,gnupg,debian-archive-keyring,locales trixie "$PWD/base" http://deb.debian.org/debian
+fi
+printf '#!/bin/sh\nexit 101\n' >base/usr/sbin/policy-rc.d
+chmod +x base/usr/sbin/policy-rc.d
+echo r76s >base/etc/hostname
+printf '127.0.0.1 localhost\n127.0.1.1 r76s.home.arpa r76s\n::1 localhost ip6-localhost ip6-loopback\n' >base/etc/hosts
+: >base/etc/apt/sources.list
+cp /repo/config/debian.sources base/etc/apt/sources.list.d/
+printf 'Acquire::Retries "5";\nAcquire::Languages "none";\n' >base/etc/apt/apt.conf.d/80r76s
+/repo/scripts/in-root base /bin/bash -se <<'BOOTSTRAP'
+apt-get update -o APT::Update::Error-Mode=any
+apt-get -y full-upgrade
+echo 'iperf3 iperf3/start_daemon boolean false' | debconf-set-selections
+apt-get -y --no-install-recommends install \
+  systemd-sysv systemd-timesyncd dbus dbus-user-session udev kmod initramfs-tools zstd \
+  openssh-server sudo passwd login bash-completion man-db less vim-tiny nano tmux \
+  procps psmisc htop lsof tcpdump ethtool iproute2 iputils-ping iputils-tracepath \
+  netbase isc-dhcp-client bridge-utils vlan nftables iptables dnsutils curl wget rsync \
+  wireless-regdb iw wpasupplicant hostapd bluez rfkill \
+  libgl1-mesa-dri mesa-vulkan-drivers libegl-mesa0 libdrm-tests mesa-utils \
+  alsa-utils ffmpeg v4l-utils gpiod pciutils usbutils i2c-tools mmc-utils \
+  irqbalance iperf3 fio sysstat lm-sensors linux-cpupower stress-ng \
+  smartmontools nvme-cli hdparm \
+  gdisk fdisk parted cloud-guest-utils dosfstools e2fsprogs exfatprogs btrfs-progs xfsprogs \
+  lvm2 cryptsetup-bin util-linux apparmor apparmor-utils \
+  python3 python3-apt jq bc tzdata openssl gzip xz-utils unzip file \
+  logrotate cron ca-certificates gpgv sqlite3 attr acl
+sed -i -e 's/^# \(en_US.UTF-8 UTF-8\)/\1/' -e 's/^# \(zh_CN.UTF-8 UTF-8\)/\1/' /etc/locale.gen
+locale-gen
+ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+echo Asia/Shanghai >/etc/timezone
+printf 'LANG=C.UTF-8\n' > /etc/default/locale
+systemctl disable hostapd.service irqbalance.service || true
+systemctl enable ssh.service fstrim.timer apparmor.service
+rm -f /etc/ssh/ssh_host_* /var/lib/systemd/random-seed
+apt-get clean
+BOOTSTRAP
+
+touch /build/rootfs/base/.ready

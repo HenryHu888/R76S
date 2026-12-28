@@ -1,0 +1,414 @@
+#!/usr/bin/python3 -I
+"""Offline R13 board acceptance. Write a fresh private evidence directory. No interface or profile changes."""
+import argparse
+import fcntl
+import hashlib
+import json
+import math
+import os
+import struct
+from pathlib import Path
+import re
+import resource
+import runpy
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+BIN=Path('/usr/local/sbin')
+VECTORS=Path('/usr/share/r76s/samples/r76s-stripes.json')
+LTS='6.18.71-r76s-r13'
+BSP='6.12.81-r76s-media-r13'
+PROFILES={'stock':LTS,'open':LTS,'turbo':LTS,'bsp':BSP}
+EXTERNAL=['independent cold boot','power and reset cause','physical Ethernet peers','Wi-Fi RF and Bluetooth peers',
+          'storage write endurance','physical HDMI, audio and CEC','USB drive and FPC fixtures',
+          'RTC battery retention','guest lifecycle','secure PCI isolation','prolonged thermal testing']
+
+def require(ok):
+    if not ok: raise ValueError('incomplete acceptance evidence')
+
+def read(p):return Path(p).read_text().strip()
+
+def board(root,kernel):
+    def path(name):return root/name
+    ids=path('proc/device-tree/compatible').read_bytes().split(b'\0')
+    require(b'rockchip,rk3576' in ids and set(ids)&{b'friendlyarm,nanopi-r76s',b'friendlyelec,nanopi-r76s'})
+    require(b'linux,dummy-virt' not in ids and read(path('etc/r76s/image-revision'))=='13')
+    ed=read(path('etc/r76s/edition'))
+    require(ed in ('pve','debian') and read(path('boot/firmware/R76S13.ID'))=='R76S-R13')
+    cmd=read(path('proc/cmdline')).split()
+    profile,=[s.partition('=')[2] for s in cmd if s.startswith('r76s.profile=')]
+    require(profile in PROFILES and PROFILES[profile]==kernel)
+    trials=[s.partition('=')[2] for s in cmd if s.startswith('r76s.trial=')]
+    if trials or profile!='stock':
+        require(trials==[profile] and read(path('run/r76s-trial-ok'))==read(path('proc/sys/kernel/random/boot_id')))
+        require(read(path('sys/class/watchdog/watchdog0/device/r76s_trial'))=='accepted '+profile)
+    return dict(edition=ed,profile=profile,kernel=kernel,revision=13)
+
+def plan(ctx,groups):
+    if 'rknn' in groups:
+        require(ctx['profile'] in ('turbo','bsp'))
+    tasks=[
+        ('kernel','kernel-check both','text',210),
+        ('board','report','stdout',170),
+        ('nic','nic-verify inspect','file',60),
+        ('io','io-verify inspect','file',60),
+        ('radio','radio-verify inventory','file',55),
+        ('sdio','radio-verify sdio','file',55),
+        ('rtc','rtc-verify --wait-seconds 4','stdout',45),
+        ('emmc','storage-verify --target emmc','stdout',90),
+        ('tf','storage-verify --target tf','stdout',90),
+        ('rng','io-verify rng','file',30)]
+    if ctx['edition']=='pve':
+        tasks.append(('standalone','footprint --samples 5 --interval 3 --require-standalone','stdout',60))
+    if 'compute' in groups:
+        tasks.extend([('cpu','cpu-verify --samples 5 --parallel-seconds 30','file',185),
+                      ('memory','memory-verify --cycles --mib 1024 --seconds 45','file',210),
+                      ('onnx','onnx-check','text',90)])
+    if 'media' in groups:
+        if ctx['profile']!='bsp':
+            tasks.extend([('gles','gpu-verify --api gles --frames 16','file',130),
+                          ('vulkan','gpu-verify --api vulkan --frames 16','file',130)])
+        if ctx['profile'] in ('stock','open'):
+            tasks.append(('v4l2','vdec-check --rounds 8 --suspend --dmabuf','text',320))
+        if ctx['profile']!='stock':
+            tasks.append(('mpp','mpp-verify --rounds 2','file',900))
+    if 'rknn' in groups:
+        tasks.extend([('matmul','npu-check','text',60),
+                      ('model','rknn-model-check --mode both --only all --seconds 5 --dual-seconds 30','file',300)])
+    return tasks
+
+def text_result(name,raw):
+    if name=='kernel':
+        lines=raw.splitlines()
+        require(len(lines)==2)
+        for kernel in [LTS,BSP]:
+            token,=[s for s in lines if s.startswith('PASS '+kernel+' ')]
+            match=re.fullmatch(r'PASS (\S+) (\d+)/(\d+) files, (\d+) module paths, ZFS matches Image, inventory [0-9a-f]{64}',token)
+            require(match and match[1]==kernel and int(match[2])==int(match[3])>2000 and int(match[4])>0)
+    elif name=='onnx':
+        found=re.findall(r'^PASS onnxinference provider=cpu opt=(disable-all|enable-all) frames=96 scores=288 max_abs_error=([0-9.e+-]+) fp16_roundtrip=(\d+)$',raw,re.M)
+        require([r[0] for r in found]==['disable-all','enable-all'])
+        require(all(0<=float(r[1])<=2e-5 and int(r[2])>0 for r in found))
+    elif name=='v4l2':
+        require(raw.splitlines()[-1]=='PASS H.264 + HEVC, 8 rounds each, 384/384 NV12 frames, 384 decoder IRQ, 0 IOMMU IRQ, suspend=True, DMA-BUF=True')
+    elif name=='matmul':
+        for i in (0,1):require(raw.splitlines().count(f'NPU {i}: INT8 64x64, all 4096 outputs match CPU')==1)
+    else:require(False)
+    return 'verified'
+
+def verify_model(doc,ctx):
+    require(doc['passed'] is True and doc['profile']==ctx['profile'] and ctx['profile'] in ('turbo','bsp'))
+    require(doc['test_cases']==32 and doc['error_limit']==.005 and doc['thermal_cutoff_mC']==82000)
+    require(doc['status']=='passed' and doc['stage']=='complete' and doc['requested_mode']=='both' and doc['requested_group']=='all')
+    require(re.fullmatch('[0-9a-f]{64}',doc['output_sha256']) and doc['runtime_sha256']==doc['expected_runtime_sha256'])
+    ref=VECTORS
+    require(digest(ref)==doc['vectors_sha256']=='fade597f85852139b9c0a40dabe329e90a9e9897809b4b9308d3429dd7576093')
+    require(doc['rknn_sha256']=='aa468c615e6c501213681ab96ed9c0554a3dfdc19d7a04ea8249db40da131052')
+    require(doc['runtime_sha256']=='4b6cc575bedf8952b13db4b1190fa3b3d2ac213f00be774ff6ccd19d651970c0')
+    golden=json.loads(ref.read_text())
+    require(doc['onnx_sha256']==golden['onnx_sha256'] and doc['labels']==golden['labels'])
+    cases=golden['cases']
+    require(len(cases)==32)
+    keys=set()
+    for mode,suffix in [('sync',''),('wait','_wait')]:
+        for name,masks in [('core0',[1]),('core1',[2]),('dual',[1,2]),('combined',[3])]:
+            k=name+suffix
+            keys.add(k)
+            group=doc['groups'][k]
+            require(group['masks']==masks and group['mode']==mode and len(group['cores'])==len(masks))
+            require(group['requested_seconds']==(30 if name=='dual' else 5))
+            require(group['verified_frames']==sum(r['verified_frames'] for r in group['cores']))
+            irq=group['irq_delta']
+            require(len(irq)==2 and all(type(v) is int and v>=0 and bool(v)==bool(sum(masks)&(1<<i)) for i,v in enumerate(irq)))
+            for row,mask in zip(group['cores'],masks):
+                nf=row['verified_frames']
+                require(type(nf) is int and nf>=64 and row['verified_scores']==nf*8 and row['labelled_correct']==nf)
+                require(row['mask']==mask and row['physical_cores']==[i for i in range(2) if mask&(1<<i)])
+                require(row['wait_calls']==(nf if mode=='wait' else 0) and 0<=row['matched_frame_ids']<=nf)
+                require(row['output_sha256']==doc['output_sha256'] and 0<=row['max_abs_error']<=doc['error_limit'])
+                batches=row['worker_batches']
+                require(type(batches) is int and batches>0)
+                if k=='combined_wait':
+                    require(row['batch_limit']==192 and 64*batches<=nf<=192*batches)
+                    require(0<=row['peak_residual_sync_files']<=193 and
+                            row['peak_residual_sync_files']<=row['residual_sync_files']<=nf+batches)
+                else:
+                    require(batches==1 and row['batch_limit'] is None and
+                            row['residual_sync_files']==row['peak_residual_sync_files']==0)
+                scores=row['scores']
+                require(len(scores)==32)
+                for raw,case in zip(scores,cases):
+                    require(len(raw)==8 and all(math.isfinite(v) for v in raw) and raw.index(max(raw))==case['class'])
+                    require(max(abs(x-y) for x,y in zip(raw,case['expected']))<=doc['error_limit'])
+                require(hashlib.sha256(b''.join(struct.pack('<8f',*v) for v in scores)).hexdigest()==doc['output_sha256'])
+    require(set(doc['groups'])==keys)
+
+def verify_rga(doc,rnd):
+    # FFmpeg can expand an explicit RGA2-Pro mask to both engines. Its two
+    # filter runs are data-path checks. Only the direct pair proves routing.
+    require(doc['new_media_kernel_warnings']==0 and doc['taint_before']==doc['taint_after'])
+    require(doc['psnr_min_yuv_db']['scale']==[24,22,22] and doc['counter_max_error']==20)
+    lines=('rga0','rga1')
+    for line,irq in zip(lines,(360,361)):
+        require(doc['irq_gic'][line]==doc['drivers'][line]['gic']==irq and doc['drivers'][line]['driver']=='rga2')
+    keys=('rga-scale-0','rga-scale-1')
+    require(set(rnd['rga_direct'])==set(keys))
+    frames=rnd['matrix'][keys[0]]['frames']
+    require(len(frames)==12)
+    for k in ('sha256','reference_sha256'):
+        require(len({f[k] for f in frames})==12 and all(re.fullmatch('[0-9a-f]{64}',f[k]) for f in frames))
+    for index,f in enumerate(frames):
+        require(f['index']==index and 0<=f['marker_error']<=20 and len(f['psnr_db'])==3)
+        for value,limit in zip(f['psnr_db'],(24,22,22)):
+            require(value is None or math.isfinite(value) and value>=limit)
+    for direct,field,observed in ((False,'matrix','rga_ffmpeg_observed'),(True,'rga_direct','rga_scheduler_0_1')):
+        paths=[]
+        for i,key in enumerate(keys):
+            row=rnd[field][key]
+            require(row['status']=='passed' and row['exit']==0 and row['check']=='scale' and
+                    row['format']=='nv12' and row['size']==[320,180] and row['frames']==frames)
+            fd=row['fds']
+            require(fd['input']>=1 and fd['output']>=2 and fd['exporters'] and '/dev/rga' in fd['devices'])
+            delta=row['irq_delta_cpu0_7']
+            require(set(delta)==set(doc['irq_gic']))
+            for name,values in delta.items():
+                require(len(values)==8 and all(type(x) is int and x>=0 for x in values))
+                require(not name.endswith('_mmu') or sum(values)==0)
+            active=[line for line in lines if sum(delta[line])]
+            require(len(active)==1 and sum(delta[active[0]])==12)
+            paths.append(active[0])
+            if direct:
+                require(row['core_mask']==4<<i and row['librga_sha256']==
+                        'e150bda757fb5e8a649c429ec7cabaf851aa2a3be554ed494d5519e8790d943b')
+                require(fd['devices']==['/dev/rga'] and 'system' in fd['exporters'] and sum(delta['jpegd'])==0)
+            else:
+                require('/dev/mpp_service' in fd['devices'] and sum(delta['jpegd'])==12)
+                require(row['engines']==['jpegd','rga'] and row['command'][row['command'].index('-vf')+1]==
+                        f'scale_rkrga=w=320:h=180:format=nv12:core=rga2_core{i},hwdownload,format=nv12,showinfo=checksum=0')
+        require(paths==rnd[observed] and (not direct or set(paths)==set(lines)))
+    return frames
+
+def evidence(name,doc,ctx):
+    require(isinstance(doc,dict))
+    if name not in ('standalone','rtc'):
+        require(doc['kernel']==ctx['kernel'])
+    if name=='board':
+        require(doc['image_revision']==13 and doc['profile']==ctx['profile'] and doc['edition']==ctx['edition'])
+        require(doc['mode']=='quick' and doc['check_exit']==0 and doc['failed']==[] and doc['missing_checks']==[])
+        require(all(doc['checks'][k]=='OK' for k in ('ZFS hostid','DW watchdog','thermal sensors','online CPU count',
+                  'vmbr0 management IPv4','vmbr1 no host address','Rockchip driver bindings','WAN host input guard')))
+        return 'observed'
+    if name=='rtc':
+        if doc['status']=='partial' and doc['pending'] and not doc['failed']:return 'pending'
+        require(doc['status']=='passed' and doc['in_sync'] is True and not doc['pending'] and not doc['failed']
+                and doc['ticks']>0 and doc['unpowered_retention']=='untested')
+        return 'verified'
+    require(doc['schema']==(2 if name=='model' else 1))
+    if name=='standalone':
+        require(doc['standalone'] is True and len(doc['samples'])==5 and doc['standalone_savings_group_pss_kib']==0)
+        require(all(s['total_pss_kib']>=s['core_pss_kib']>0 and not s['read_errors'] and not s['standalone_savings_group_pss_kib'] for s in doc['samples']))
+    elif name in ('tf','emmc'):
+        require(doc['read_only'] is True and set(doc['checks'])=={name})
+        dev=doc['checks'][name]
+        if doc['status']=='partial' and dev['status'] in ('unavailable','partial'):return 'pending'
+        require(doc['status']==dev['status']=='passed' and dev['mode_verified'] is True)
+        check=dev['read_only']
+        require(check['loader_offset']==32768 and check['loader_bytes']==16*1024**2-32768
+                and len(check['passes'])==2 and re.fullmatch('[a-f0-9]{64}',check['sha256']))
+    elif name in ('io','radio','nic'):
+        require(doc['status']=='observed')
+        if name=='nic':
+            require(doc['role']=='inspect' and set(doc['ports'])=={'lan','wan'} and not doc['phases'])
+            if doc['issues']:return 'pending'
+        elif name=='radio':
+            require(doc['mode']=='inventory' and doc['bindings'])
+            if doc['issues']:return 'pending'
+        else:
+            require(doc['mode']=='inspect')
+            if doc['unavailable']:return 'pending'
+        return 'observed'
+    elif name=='sdio':
+        if doc['status']=='review' and doc['issues']:return 'pending'
+        evt=doc['sdio_boot']
+        require(doc['status']=='evidence-matched' and doc['mode']=='sdio' and not doc['issues'])
+        require(evt['enumerations']==evt['sdr104']==1 and not any(evt[k] for k in ('cmd11_timeout','command_timeout','uhs_failure')))
+    elif name=='rng':
+        require(doc['mode']=='rng' and doc['status']=='evidence-matched' and doc['bytes_read']==4096
+                and doc['provider']==('rockchip' if ctx['kernel']==BSP else 'rockchip-rng'))
+    elif name=='cpu':
+        if doc['status']=='partial':return 'pending'
+        require(doc['status']=='passed' and doc['samples']==5 and sorted(doc['cpus'])==list(range(8)))
+        require(len(doc['serial'])==8 and all(len(row['samples'])==5 and row['verified_values']>0 for row in doc['serial']))
+        require(doc['scheduler']['a72_majority'] is True and doc['parallel']['seconds']==30 and
+                len(doc['parallel']['workers'])==8 and doc['parallel']['verified_values']>0)
+    elif name=='memory':
+        require(doc['status']=='passed' and doc['returncode']==0 and doc['ddr_requested'] is True)
+        require(set(doc['phases'])=={'initialize','write','read_compare','copy'})
+        for key in ('write','read_compare','copy'):
+            v=doc['phases'][key]
+            require(v['verified_bytes']>0 and v['ddr']['validated_windows']>0)
+            require(all(v['ddr'][ch][rw+'_bytes']>0 for ch in ('channel0','channel1') for rw in ('read','write')))
+    elif name in ('gles','vulkan'):
+        if doc['status']=='unavailable':return 'pending'
+        require(doc['status']=='passed' and doc['api']==name and not doc['experimental_panvk'])
+        require(doc['frames']==len(set(doc['frame_fnv1a64']))==len(doc['frame_fnv1a64'])==16 and doc['irq_delta']['job']>0)
+    elif name=='mpp':
+        require(ctx['profile']==doc['profile'] and doc['status']=='passed' and len(doc['rounds'])==2)
+        require(doc['profile'] in ('turbo','open','bsp') and doc['requested_rounds']==2)
+        decoder={'decode-'+c for c in ('h264','hevc','vp9','av1')}|{'h264-rga-hevc'}
+        allcases=decoder|{'decode-mjpeg','encode-h264','encode-hevc','encode-mjpeg','rga-scale-0','rga-scale-1'}
+        scaled=None
+        for rnd in doc['rounds']:
+            require(set(rnd['matrix'])==allcases)
+            pictures=verify_rga(doc,rnd)
+            require(scaled is None or scaled==pictures)
+            scaled=pictures
+            for k,case in rnd['matrix'].items():
+                skip=doc['profile']=='open' and k in decoder
+                require(case['status']==('skipped-v4l2-owner' if skip else 'passed'))
+    elif name=='model':
+        verify_model(doc,ctx)
+    else:require(False)
+    return 'verified'
+
+def output_folder(folder):
+    require(folder.is_absolute() and folder==folder.resolve() and folder.parent.is_dir())
+    st=folder.parent.stat()
+    require(st.st_uid==0 and not st.st_mode & 0o022)
+    folder.mkdir(mode=0o700)
+    require(stat.S_IMODE(folder.stat().st_mode)==0o700)
+
+def measure(readings):
+    require(len(readings)==6 and all(type(v) is int and -20000<v<82000 for v in readings.values()))
+    return max(readings.values())
+
+def monitor():
+    t=runpy.run_path(str(BIN/'r76s-monitor'))['temperatures']
+    def sample():
+        flags=int(read('/proc/sys/kernel/tainted'))
+        require(not flags & ((1<<7)|(1<<9)|(1<<14)))
+        return measure(t(Path('/sys/class/thermal'),os.uname().release))
+    return sample
+
+def clean(child):
+    for sig in (signal.SIGTERM,signal.SIGKILL):
+        try:os.killpg(child.pid,sig)
+        except ProcessLookupError:break
+        try:
+            child.wait(timeout=5)
+            break
+        except subprocess.TimeoutExpired:continue
+    child.wait(timeout=5)
+
+def digest(p):
+    with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+
+def invoke(task,folder,ctx,sample,row):
+    name,command,kind,limit=task
+    tool,*options=command.split()
+    exe=(BIN.parent/'bin' if tool=='npu-check' else BIN)/('r76s-'+tool)
+    row['tool_sha256']=digest(exe)
+    args=[str(exe),*options]
+    payload=folder/(name+('.txt' if kind=='text' else '.json'))
+    console=folder/(name+'.stdout') if kind=='file' else payload
+    if kind=='file':args.extend(['--out',str(payload)])
+    env={'PATH':'/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+         'LANG':'C.UTF-8','LC_ALL':'C.UTF-8','HOME':'/root','PYTHONDONTWRITEBYTECODE':'1'}
+    row['peak_mC']=sample()
+    deadline=time.monotonic()+limit
+    with console.open('xb') as out,(folder/(name+'.stderr')).open('xb') as err:
+        proc=subprocess.Popen(args,env=env,stdin=subprocess.DEVNULL,stdout=out,stderr=err,start_new_session=True)
+        try:
+            while proc.poll() is None:
+                require(time.monotonic()<deadline)
+                row['peak_mC']=max(row['peak_mC'],sample())
+                try:proc.wait(.35)
+                except subprocess.TimeoutExpired:pass
+            row['exit']=proc.returncode
+        finally:
+            if proc.poll() is None:clean(proc)
+    row['peak_mC']=max(row['peak_mC'],sample())
+    require(not payload.is_symlink() and payload.is_file() and 0<payload.stat().st_size<=16*1024*1024)
+    row.update(file=payload.name,sha256=digest(payload))
+    require(row['exit'] in (0,2))
+    raw=payload.read_text()
+    state=text_result(name,raw) if kind=='text' else evidence(name,json.loads(raw),ctx)
+    require(row['exit']==0 or state=='pending')
+    return state
+
+def save(folder,obj):
+    p=folder/'index.json'
+    tmp=folder/'.index.tmp'
+    with tmp.open('x') as f:
+        json.dump(obj,f,allow_nan=False,indent=2,sort_keys=True)
+        f.write('\n')
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(p)
+    directory=os.open(folder,os.O_DIRECTORY|os.O_RDONLY|os.O_NOFOLLOW)
+    try:os.fsync(directory)
+    finally:os.close(directory)
+
+def execute(folder,ctx,groups,sample):
+    tasks=plan(ctx,groups)
+    output_folder(folder)
+    result=dict(schema=1,**ctx,groups=['inventory',*groups],scope='selected checks only',
+                untested=list(EXTERNAL),complete=False,board_qualified=False,checks={})
+    if ctx['profile'] in ('stock','open'):result['untested'].append('RKNN on the vendor driver')
+    if ctx['profile']=='bsp':result['untested'].append('BSP Mali user space')
+    for label,desc,kind,limit in tasks:
+        result['checks'][label]=dict(status='not-run')
+    failed=False;pending=False;blocked=False
+    save(folder,result)
+    for task in tasks:
+        label=task[0];row=result['checks'][label]
+        if blocked or (failed and label in ('cpu','memory','gles','vulkan','v4l2','mpp','onnx','matmul','model')):
+            row['status']='blocked'
+            continue
+        row['status']='running'
+        save(folder,result)
+        start=time.monotonic()
+        try:
+            row['status']=invoke(task,folder,ctx,sample,row)
+            pending |= row['status']=='pending'
+        except (Exception,KeyboardInterrupt) as ex:
+            failed=True
+            row.update(status='failed',reason=type(ex).__name__)
+            blocked=label=='kernel' or isinstance(ex,(KeyboardInterrupt,InterruptedError))
+            if not blocked:
+                try:sample()
+                except Exception:blocked=True
+        finally:
+            row['elapsed_s']=round(time.monotonic()-start,3)
+            save(folder,result)
+            print(label,row['status'],flush=True)
+    result['complete']=all(r['status'] not in ('blocked','running','not-run') for r in result['checks'].values())
+    result['outcome']='failed' if failed else 'pending' if pending else 'selected-checks-complete'
+    save(folder,result)
+    return 1 if failed else 2 if pending else 0
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out',required=True,type=Path,help='new absolute subdirectory under /root or /run')
+    parser.add_argument('--compute',action='store_true',help='also run eight-core PMU, verified 1 GiB memory, DDR and ONNX checks')
+    parser.add_argument('--media',action='store_true',help='also run supported rendering and video workloads')
+    parser.add_argument('--rknn',action='store_true',help='also run RKNN matmul and model on an accepted Turbo or BSP boot')
+    opts=parser.parse_args()
+    require(os.geteuid()==0 and sys.platform=='linux')
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+    def interrupt(sig,frame):raise InterruptedError()
+    for s in (signal.SIGTERM,signal.SIGHUP):signal.signal(s,interrupt)
+    ctx=board(Path('/'),os.uname().release)
+    require(os.path.ismount('/boot/firmware'))
+    groups=[k for k in ('compute','media','rknn') if getattr(opts,k)]
+    with open('/run/lock/r76s-accept.lock','a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        return execute(opts.out,ctx,groups,monitor())
+if __name__=='__main__':
+    try:sys.exit(main())
+    except (OSError,ValueError,RuntimeError,KeyboardInterrupt) as error:
+        sys.exit('Stopped ('+type(error).__name__+'). Require a confirmed R13 R76S host, compatible profile, root and a new private directory.')

@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    tty1) set -- --noreset --noclear ;;
+    ttyS0) set -- --keep-baud 1500000,115200,57600,38400,9600 ;;
+    *) exit 1 ;;
+esac
+if test -e /etc/r76s/unenrolled; then
+    /usr/local/libexec/r76s/first-login console || exit 1
+fi
+exec /sbin/agetty -o '-- \u' "$@" - "${TERM:-linux}"

@@ -1,0 +1,120 @@
+#!/usr/bin/python3
+"""Inspect the R76S radio buses and UART DMA links without initiating any radio traffic."""
+import argparse
+import json
+from pathlib import Path
+import re
+
+def read(p):
+    try:
+        return p.read_text(errors="replace").strip()
+    except OSError:
+        return ""
+
+def real(p):
+    try:
+        return p.resolve(strict=True)
+    except (OSError,RuntimeError):
+        return None
+
+def inside(p,dev):
+    full=real(p)
+    return bool(full and dev and (dev==full or dev in full.parents))
+
+def bound(p,driver):
+    name=real(p/"driver")
+    return bool(name and name.name==driver)
+
+def group(data,field,pattern):
+    m=re.search(r"^"+field+r":[ \t]*"+pattern+r"[ \t]*$",data,re.M)
+    return m[1] if m else None
+
+def ios(data):
+    def num(key,pattern):
+        s=group(data,key,pattern)
+        return int(s) if s else None
+    return dict(clock_Hz=num("clock",r"([0-9]{1,9}) Hz"),
+                actual_clock_Hz=num("actual clock",r"([0-9]{1,9}) Hz"),
+                width_bits=num("bus width",r"[012] \(([148]) bits\)"),
+                timing=group(data,"timing spec",r"[0-9]+ \((sd uhs (?:SDR12|SDR25|SDR50|SDR104|DDR50)|sd high-speed|legacy)\)"),
+                signal_V=group(data,"signal voltage",r"[0-9]+ \((3\.30|1\.80|1\.20) V\)"))
+
+def sdio(sys):
+    bus=real(sys/"bus/platform/devices/2a320000.mmc")
+    result=dict(controller=bool(bus),rtl8822cs=False,rtw88=False,interface=False,**ios(""))
+    for p in sorted((sys/"bus/sdio/devices").glob("mmc*:*:1")):
+        m=re.fullmatch(r"(mmc[0-9]{1,3}):[0-9a-fA-F]{4}:1",p.name)
+        if not m or not inside(p,bus):
+            continue
+        if (read(p/"vendor").lower(),read(p/"device").lower())!=("0x024c","0xc822"):
+            continue
+        result.update(rtl8822cs=True,rtw88=any(bound(p,s) for s in ("rtw88_8822cs","rtw_8822cs")),
+                      interface=any(inside(dev/"device",real(p)) and (dev/"phy80211").is_dir()
+                                    for dev in (sys/"class/net").glob("*")))
+        result.update(ios(read(sys/"kernel/debug"/m[1]/"ios")))
+        break
+    return result
+
+def uart(sys,address,serial):
+    port=real(sys/"bus/platform/devices"/(address+".serial"))
+    pl330=real(sys/"bus/amba/devices/2abb0000.dma-controller")
+    # PL330 is an AMBA device. Match the controller behind the DMA symlink,
+    # independent of dynamic channel numbers.
+    def dma(direction):
+        if not port:
+            return False
+        target=real(port/("dma:"+direction))
+        return bool(target and pl330 and pl330 in target.parents)
+    names=("tx","rx","fe","pe","brk","oe","bo")
+    counts={k:None for k in names}
+    if port and serial:
+        m=re.search(r"^[0-9]+:\s+uart:\S+\s+mmio:0x0*"+address+r"\b([^\n]*)",serial,re.I|re.M)
+        if m:
+            vals=dict(re.findall(r"\b(tx|rx|fe|pe|brk|oe|bo):([0-9]{1,10})\b",m[1]))
+            if "tx" in vals and "rx" in vals:
+                counts={n:int(vals.get(n,0)) for n in names}
+    return dict(controller=bool(port),dma_tx=dma("tx"),dma_rx=dma("rx"),**counts)
+
+def bluetooth(sys):
+    port=real(sys/"bus/platform/devices/2ad80000.serial")
+    result=dict(rtl8822cs_bt=False,hci_uart_h5=False,hci=False)
+    for dev in (sys/"bus/serial/devices").glob("*"):
+        if not inside(dev,port) or "realtek,rtl8822cs-bt" not in read(dev/"of_node/compatible").split("\0"):
+            continue
+        result.update(rtl8822cs_bt=True,hci_uart_h5=bound(dev,"hci_uart_h5"),
+                      hci=any(inside(p,real(dev)) for p in (sys/"class/bluetooth").glob("hci[0-9]*")))
+        break
+    return result
+
+def status(root=Path("/"),counters=False):
+    sys=root/"sys"
+    serial=read(root/"proc/tty/driver/serial") if counters else ""
+    return dict(wifi=sdio(sys),bluetooth=bluetooth(sys),
+                uart5=uart(sys,"2ad80000",serial),uart6=uart(sys,"2ad90000",serial))
+
+def radio_ok(d):
+    return (all(d["wifi"][k] for k in ("rtl8822cs","rtw88","interface")) and
+            all(d["bluetooth"].values()))
+
+def dma_ok(d,key):
+    return d[key]["dma_tx"] and d[key]["dma_rx"]
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--json",action="store_true")
+    p.add_argument("--counters",action="store_true",help="read /proc/tty/driver/serial (may wake idle serial ports)")
+    p.add_argument("--require-radio",action="store_true",help="require both RTL8822CS functions and their interfaces")
+    p.add_argument("--require-dma",action="store_true",help="require both UART5 PL330 DMA links while Bluetooth is in use")
+    p.add_argument("--require-uart6",action="store_true",help="require both FPC UART6 PL330 DMA links while the port is in use")
+    a=p.parse_args()
+    d=status(counters=a.counters)
+    if a.json:
+        print(json.dumps(d,sort_keys=True))
+    else:
+        for group,values in d.items():
+            print(group," ".join(f"{k}={v if v is not None else 'unknown'}" for k,v in values.items()))
+        print("Idle serial ports may release DMA channels. Interface registration does not verify radio reception.")
+    return int((a.require_radio and not radio_ok(d)) or (a.require_dma and not dma_ok(d,"uart5"))
+               or (a.require_uart6 and not dma_ok(d,"uart6")))
+if __name__=="__main__":
+    raise SystemExit(main())

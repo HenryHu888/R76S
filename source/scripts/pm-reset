@@ -1,0 +1,79 @@
+#!/usr/bin/python3
+"""Adapt the pinned RK3576 reset series to the Cooluc 6.18.71 power domain implementation."""
+from pathlib import Path
+import hashlib
+import subprocess
+import sys
+import tempfile
+
+src=Path("drivers/pmdomain/rockchip/pm-domains.c")
+patch=Path("/repo/work/src/rk3576-extra/rk3576/npu/0003-pmdomain-rockchip-cycle-an-optional-power-domain-reset-on-power-on.patch")
+settle=patch.with_name("0036-pmdomain-rockchip-settle-rk3576-nputop-and-vop-after-power-on.patch")
+before="4128358395e49fe50a4c282fd43ad53c4b66d52274816b0c76542ad2dae9d871"
+reset_only="8420fb61ad0a0f1b0fa998c87a6da8b669c5cddc2c2599c4122bf7515a659b54"
+after="7d747dacd784befa7511e10e0a89b5f3f2984a11f3e48346cde6d99ae89da3df"
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+def swap(text,a,b):
+    if text.count(a)!=1:
+        raise SystemExit("Unexpected power domain source: "+a)
+    return text.replace(a,b)
+
+def finish(text):
+    actual=hashlib.sha256(text.encode()).hexdigest()
+    if actual!=reset_only:
+        sys.exit("Review reset backport digest "+actual)
+    # Local patch 0036 includes the BIU-cycle variant of the vendor table.
+    # In Cooluc's source SDOMAIN_RK3576 already means 15 us. Keep the
+    # existing NPUTOP and VOP entries and wait after each BIU deassert too.
+    for core in (0,1):
+        entry=f'[RK3576_PD_NPU{core}]\t= DOMAIN_RK3576("npu{core}"'
+        text=swap(text,entry,entry.replace('= DOMAIN_', '= SDOMAIN_'))
+    actual=hashlib.sha256(text.encode()).hexdigest()
+    if actual!=after:
+        sys.exit("Review BIU settle backport digest "+actual)
+    src.write_text(text)
+    print("RK3576 NPU power-domain reset and BIU settle applied",actual)
+
+if digest(patch)!="d3de338ba156a8a5c0c51462f5fa932ad7fbae3d0fafc3b668773dd2a6bc5bf7":
+    sys.exit("Unexpected RK3576 power domain patch")
+if digest(settle)!="30a0dd24d9898f6b38795f28d4dc6b831f2408c37795df250a8f5237d77eaff9":
+    sys.exit("Unexpected RK3576 settle patch")
+if digest(src)==after:
+    print("RK3576 NPU power-domain reset and BIU settle already present")
+    sys.exit(0)
+if digest(src)==reset_only:
+    finish(src.read_text())
+    sys.exit(0)
+if digest(src)!=before:
+    sys.exit("Expected the pinned Cooluc 6.18 power domain source")
+# Bring two context differences into line with the reviewed patch. In the
+# Cooluc version the settle delay was before checking the idle transition.
+text=swap(src.read_text(),"#include <linux/clk.h>\n","#include <linux/clk.h>\n#include <linux/delay.h>\n")
+delay="\t\tif (pd->info->delay_us)\n\t\t\tudelay(pd->info->delay_us);\n\n"
+text=swap(text,delay,"")
+qos="\t\trockchip_pmu_restore_qos(pd);"
+text=swap(text,qos,"\t\t/* Some domains need to settle before the QoS registers answer. */\n"+delay+qos)
+with tempfile.TemporaryDirectory() as temp:
+    tmp=Path(temp)/src
+    tmp.parent.mkdir(parents=True)
+    tmp.write_text(text)
+    subprocess.run(["git","apply","--whitespace=error",str(patch)],cwd=temp,check=True)
+    text=tmp.read_text()
+# A domain whose reset fails must not continue into QoS or device resume.
+text=swap(text,"""			reset_control_assert(pd->reset);
+			usleep_range(10, 20);
+			reset_control_deassert(pd->reset);
+""","""			ret = reset_control_assert(pd->reset);
+			if (!ret) {
+				usleep_range(10, 20);
+				ret = reset_control_deassert(pd->reset);
+			}
+			if (ret) {
+				dev_err(pmu->dev, "failed to reset domain '%s': %d\\n",
+					pd->genpd.name, ret);
+				rockchip_pd_power_on_rollback(pd);
+				goto out;
+			}
+""")
+finish(text)

@@ -1,0 +1,10 @@
+[Unit]
+Description=Save the R76S clock lower bound after network synchronization
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=15min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

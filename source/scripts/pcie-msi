@@ -1,0 +1,49 @@
+#!/usr/bin/python3
+"""Expose a second DWC MSI bank on the R76S root ports, preserving AER/PME."""
+from hashlib import sha256
+from pathlib import Path
+from sys import argv
+
+src=Path("drivers/pci/controller/dwc/pcie-dw-rockchip.c")
+flavour=argv[1]
+digest, operation, device, board = {
+    "lts": ("0307bb476d2e402fe6ed318f3bfa7b0061ace3e3e4e72646834ef62966209949",
+            "rockchip_pcie_host_ops", "rockchip->pci.dev", "friendlyarm"),
+    "bsp": ("d212248fae80f4b3093c1267a07e160b7e735493e4805f4d22ec248ecd30b2b6",
+            "rk_pcie_host_ops", "dev", "friendlyelec"),
+}[flavour]
+include='#include "pcie-designware.h"\n'
+line=f'\tpp->ops = &{operation};\n'
+param="""
+/* NanoPi R76S. Keep the generic single-bank option for field diagnosis. */
+static bool r76s_msi64 = true;
+module_param(r76s_msi64, bool, 0444);
+MODULE_PARM_DESC(r76s_msi64, "Enable two MSI banks on RK3576 NanoPi R76S");
+"""
+setting=f"""
+	/*
+	 * RK3576 has an aggregate MSI interrupt plus eight 32-vector banks.
+	 * The root port requests a power-of-two allocation for PME/AER.
+	 * The RTL8125B needs at least 22 individual MSI-X vectors for RSS.
+	 * A 16-vector root-port allocation leaves only 16 in the first bank.
+	 * Keep the aggregate GIC interrupt and the generic DWC allocator.
+	 */
+	if (r76s_msi64 && !pp->num_vectors &&
+	    of_machine_is_compatible("{board},nanopi-r76s") &&
+	    of_device_is_compatible({device}->of_node, "rockchip,rk3576-pcie") &&
+	    !of_property_present({device}->of_node, "msi-parent") &&
+	    !of_property_present({device}->of_node, "msi-map"))
+		pp->num_vectors = 2 * MAX_MSI_IRQS_PER_CTRL;
+"""
+data=src.read_text()
+earlier=setting.replace(
+    "\t * The RTL8125B needs at least 22 individual MSI-X vectors for RSS.\n"
+    "\t * A 16-vector root-port allocation leaves only 16 in the first bank.",
+    "\t * An RTL8125B then needs a contiguous block of 32 for native RSS.")
+raw=data.replace(param,"").replace(setting,"").replace(earlier,"")
+if sha256(raw.encode()).hexdigest()!=digest or raw.count(line)!=1 or raw.count(include)!=1:
+    raise SystemExit("Unexpected RK3576 host driver, re-check MSI layout")
+want=raw.replace(include,include+param).replace(line,line+setting)
+if data!=want:
+    src.write_text(want)
+print("R76S",flavour,"two 32-vector DWC MSI banks with pcie_dw_rockchip.r76s_msi64=0 fallback")

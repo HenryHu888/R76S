@@ -1,0 +1,47 @@
+#!/bin/bash
+set -euo pipefail
+cd /build/src
+for lib in mpp librga; do
+    if [[ ! -d $lib ]]; then
+        mkdir "$lib"
+        tar xzf /repo/work/downloads/"$lib".tar.gz --strip-components=1 -C "$lib"
+    fi
+done
+stage=/build/stage/media
+dst="$stage/usr/local"
+cmake -S mpp -B mpp-build -GNinja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib \
+   -DCMAKE_C_FLAGS_RELEASE='-O3 -DNDEBUG -mtune=cortex-a72.cortex-a53' \
+   -DCMAKE_CXX_FLAGS_RELEASE='-O3 -DNDEBUG -mtune=cortex-a72.cortex-a53' \
+   -DBUILD_TEST=ON -DRKPLATFORM=ON -DHAVE_DRM=ON
+cmake --build mpp-build -j "${JOBS:-3}"
+DESTDIR="$stage" cmake --install mpp-build
+install -d "$dst/lib" "$dst/include/rga" "$dst/include/rknn" "$dst/bin" "$stage/usr/share/doc/r76s-media"
+install -m644 librga/libs/Linux/gcc-aarch64/librga.so "$dst/lib/librga.so.2"
+ln -sfn librga.so.2 "$dst/lib/librga.so"
+cp -a librga/include/. "$dst/include/rga/"
+install -m644 /repo/work/downloads/rknn/librknnrt.so "$dst/lib/"
+install -m644 /repo/work/downloads/rknn/*.h "$dst/include/rknn/"
+gcc -std=gnu11 -Wall -Wextra -Werror -O3 -mtune=cortex-a72.cortex-a53 \
+    -isystem "$dst/include/rknn" /repo/src/npu-check.c -L"$dst/lib" -lrknnrt -o "$dst/bin/r76s-npu-check"
+install -Dm644 /repo/src/npu-check.c "$stage/usr/share/doc/r76s-media/npu-check.c"
+gcc -std=gnu11 -Wall -Wextra -Werror -O3 -mtune=cortex-a72.cortex-a53 \
+    /repo/src/gpu-check.c -lEGL -lGLESv2 -lgbm -o "$dst/bin/r76s-gpu-check"
+install -Dm644 /repo/src/gpu-check.c "$stage/usr/share/doc/r76s-media/gpu-check.c"
+gcc -std=gnu11 -Wall -Wextra -Werror -O3 -mtune=cortex-a72.cortex-a53 \
+    /repo/src/opencl-check.c -lOpenCL -o "$dst/bin/r76s-opencl-check"
+install -Dm644 /repo/src/opencl-check.c "$stage/usr/share/doc/r76s-media/opencl-check.c"
+cp lts-final/include/uapi/drm/rocket_accel.h "$dst/include/"
+gcc -std=gnu11 -Wall -Wextra -Werror -O3 -mtune=cortex-a72.cortex-a53 \
+    -I"$dst/include" -I/usr/include/libdrm /repo/src/rocket-check.c -o "$dst/bin/r76s-rocket-check"
+install -Dm644 /repo/src/rocket-check.c "$stage/usr/share/doc/r76s-media/rocket-check.c"
+/repo/scripts/mali
+as /repo/src/kvm-guest.S -o mpp-build/kvm-guest.o
+install -d "$dst/libexec/r76s"
+ld -Ttext=0 mpp-build/kvm-guest.o -o mpp-build/kvm-guest.elf
+objcopy -O binary -j .text mpp-build/kvm-guest.elf "$dst/libexec/r76s/kvm-guest.bin"
+install -Dm644 /repo/src/kvm-guest.S "$stage/usr/share/doc/r76s-media/kvm-guest.S"
+cp -a mpp/LICENSES "$stage/usr/share/doc/r76s-media/mpp"
+install -m644 librga/COPYING "$stage/usr/share/doc/r76s-media/librga.LICENSE"
+install -m644 /repo/work/downloads/rknn/LICENSE "$stage/usr/share/doc/r76s-media/RKNN-LICENSE"
+ls -lh "$dst/lib"
+find "$dst" -name 'mpi_*test'

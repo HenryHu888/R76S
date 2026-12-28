@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Read compressed NanoPi R76S releases on a Mac or Linux host. Never open a device."""
+import argparse
+import hashlib
+import json
+import lzma
+import mmap
+from pathlib import Path
+import re
+import struct
+import sys
+import uuid
+import zlib
+
+MiB = 1024**2
+SECTOR = 512
+FAT_START = 16*MiB
+ROOT_START = 528*MiB
+CHUNK = 4*MiB
+
+def require(valid, message):
+    if not valid:
+        raise ValueError(message)
+
+def u16(data, i):
+    return struct.unpack_from("<H", data, i)[0]
+
+def u32(data, i):
+    return struct.unpack_from("<I", data, i)[0]
+
+def u64(data, i):
+    return struct.unpack_from("<Q", data, i)[0]
+
+def regular(folder, name):
+    require(Path(name).name == name and name not in (".",".."), "invalid file name")
+    path = folder/name
+    require(not path.is_symlink() and path.is_file(), "missing regular file: "+name)
+    return path
+
+def listed(folder, name, raw=False):
+    lines = regular(folder, "SHA256SUMS.raw" if raw else "SHA256SUMS").read_text().splitlines()
+    hashes = [r[0] for r in map(str.split, lines) if len(r)==2 and r[1]==name]
+    require(len(hashes)==1 and re.fullmatch(r"[0-9a-f]{64}",hashes[0]), "missing or duplicate checksum: "+name)
+    return hashes[0]
+
+def gpt(header, table, here, peer, location):
+    require(header[:8]==b"EFI PART" and u32(header,12)==92, "GPT signature or size")
+    require(u32(header,16)==zlib.crc32(header[:16]+bytes(4)+header[20:92]), "GPT header CRC")
+    require(u64(header,24)==here and u64(header,32)==peer and u64(header,72)==location, "GPT location")
+    require((u32(header,80),u32(header,84))==(128,128) and u32(header,88)==zlib.crc32(table), "GPT array CRC")
+    return header[40:72]
+
+def geometry(head, tail, item):
+    require(head[510:512]==b"\x55\xaa" and head[450]==0xee, "protective MBR")
+    last = item["raw_bytes"]//SECTOR-1
+    entries = head[1024:1024+16384]
+    primary = gpt(head[512:1024],entries,1,last,2)
+    backup = gpt(tail[-512:],tail[-16896:-512],last,1,last-32)
+    require(primary==backup and entries==tail[-16896:-512] and not any(entries[256:]), "two GPT copies differ")
+    for slot,start,end,label in [(0,32768,1081343,"R76S_BOOT"),(128,1081344,last-2048,"R76S_ROOT")]:
+        row=entries[slot:slot+128]
+        require(row[56:].decode("utf-16le").rstrip("\0")==label, "GPT label")
+        require(u64(row,32)==start and u64(row,40)==end, "GPT boundaries for "+label)
+    require(str(uuid.UUID(bytes_le=entries[144:160]))==item["root_partuuid"], "root PARTUUID")
+    ext=head[ROOT_START+1024:ROOT_START+2048]
+    require(u16(ext,56)==0xef53 and ext[120:136].rstrip(b"\0")==b"R76S_ROOT", "ext4 superblock")
+    blocks=u32(ext,4)+(u32(ext,0x150)<<32)
+    require(u32(ext,24)<=6 and blocks*(1024<<u32(ext,24))==item["raw_bytes"]-529*MiB, "ext4 volume size")
+
+class BootFat:
+    """Read-only FAT32 reader for the 512 MiB OS volume or the 128 MiB installer."""
+    def __init__(self,head,*,installer=False):
+        label=b"R76S_FLASH" if installer else b"R76S_BOOT"
+        blocks=(128 if installer else 512)*2048
+        require(len(head)>=FAT_START+blocks*512, "short FAT32 volume")
+        self.head=head
+        b=head[FAT_START:FAT_START+512]
+        require(b[510:]==b"\x55\xaa" and b[82:90]==b"FAT32   " and b[71:82].rstrip()==label, "FAT32 label")
+        # mkfs.fat rounds down to the last complete track, 4 sectors short here.
+        sectors,track=u32(b,32),u16(b,24)
+        require(u16(b,11)==512 and b[13] in (1,2,4,8,16,32,64) and 1<=track<=63
+                and sectors in (blocks,blocks//track*track), "FAT sector layout")
+        self.bpc=512*b[13]
+        self.fat=FAT_START+u16(b,14)*512
+        self.fatsize=u32(b,36)*512
+        self.first=self.fat+2*self.fatsize
+        require(b[16]==2 and self.fatsize and self.first<FAT_START+sectors*512, "FAT copy count or size")
+        require(head[self.fat:self.fat+self.fatsize]==head[self.fat+self.fatsize:self.first], "FAT copies differ")
+        self.maximum=(FAT_START+sectors*512-self.first)//self.bpc+1
+        require(self.maximum*4+4<=self.fatsize, "FAT too short")
+        self.root=self.directory(u32(b,44))
+
+    def chunks(self,cluster):
+        seen=set()
+        while cluster<0x0ffffff8:
+            require(2<=cluster<=self.maximum and cluster not in seen, "invalid FAT chain")
+            seen.add(cluster)
+            pos=self.first+(cluster-2)*self.bpc
+            yield self.head[pos:pos+self.bpc]
+            cluster=u32(self.head,self.fat+cluster*4)&0x0fffffff
+
+    def directory(self,first):
+        result={}
+        long={}
+        for block in self.chunks(first):
+            for pos in range(0,len(block),32):
+                e=block[pos:pos+32]
+                if e[0]==0:
+                    return result
+                if e[0]==0xe5 or e[0]==46:
+                    long.clear()
+                    continue
+                if e[11]==15:
+                    long[e[0]&31]=e[1:11]+e[14:26]+e[28:32]
+                    continue
+                if e[11]&8:
+                    long.clear()
+                    continue
+                if long:
+                    name=b"".join(long[n] for n in sorted(long)).decode("utf-16le").split("\0")[0]
+                    long.clear()
+                else:
+                    name=".".join(x.decode("ascii").strip() for x in (e[:8],e[8:11])).rstrip(".")
+                key=name.casefold()
+                require(key not in result, "duplicate FAT path")
+                result[key]=(e[11]&16,(u16(e,20)<<16)|u16(e,26),u32(e,28))
+        return result
+
+    def read_hash(self,path,size=None):
+        parts=path.casefold().split("/")
+        items=self.root
+        for folder in parts[:-1]:
+            flag,cluster,_=items[folder]
+            require(flag, "not a FAT directory: "+folder)
+            items=self.directory(cluster)
+        flag,cluster,length=items[parts[-1]]
+        require(not flag and length>0 and (size is None or size==length), "wrong FAT file size: "+path)
+        digest=hashlib.sha256()
+        for chunk in self.chunks(cluster):
+            require(length>0,"unexpected FAT chain length")
+            digest.update(chunk[:length])
+            length-=min(len(chunk),length)
+        require(length==0,"truncated FAT file: "+path)
+        return digest.hexdigest()
+
+def inspect(head,tail,manifest,item):
+    geometry(head,tail,item)
+    for pos,key in [(32768,"idbloader.img"),(8*MiB,"u-boot.itb")]:
+        part=manifest["boot"][key]
+        require(0<part["bytes"]<8*MiB and hashlib.sha256(head[pos:pos+part["bytes"]]).hexdigest()==part["sha256"],
+                "Rockchip boot area mismatch: "+key)
+    fat=BootFat(head)
+    if manifest.get("image_revision",0)>=13:
+        require(manifest["boot"]["default"]=="stock","unsafe default")
+        require("r76stry.txt" not in fat.root and "armed.txt" not in fat.root, "unexpected boot request")
+        require(fat.read_hash("R76S13.ID",9)==hashlib.sha256(b"R76S-R13\n").hexdigest(),"boot ID mismatch")
+    require(fat.read_hash("extlinux/extlinux.conf")==item["extlinux_sha256"],"extlinux menu mismatch")
+    for version,num in [("lts",15),("bsp",5)]:
+        files=manifest["kernels"][version]["files"]
+        require("Image" in files and len(files)==num+1 and sum(k.endswith(".dtb") for k in files)==num,
+                "unexpected kernel or DTB set")
+        for name,desc in files.items():
+            path=version+"/"+name
+            require(fat.read_hash(path,desc["bytes"])==desc["sha256"],"boot file mismatch: "+path)
+
+def verify(folder,manifest,edition,write_chunk=None):
+    item=manifest["images"][edition]
+    name=item["file"]
+    require(name.endswith(".img.xz") and 529*MiB<item["raw_bytes"]<=12*1024*MiB, "unsupported image")
+    src=regular(folder,name)
+    require(src.stat().st_size==item["bytes"],"compressed size mismatch")
+    require(item["sha256"]==listed(folder,name) and item["raw_sha256"]==listed(folder,name[:-3],True),
+            "checksum files disagree with manifest")
+    with src.open("rb") as stream, mmap.mmap(-1,ROOT_START+MiB) as head:
+        zipped=hashlib.sha256()
+        for chunk in iter(lambda:stream.read(CHUNK),b""):
+            zipped.update(chunk)
+        require(zipped.hexdigest()==item["sha256"],"compressed SHA-256 mismatch")
+        print(edition, "XZ SHA-256 OK",zipped.hexdigest(),flush=True)
+        stream.seek(0)
+        raw=hashlib.sha256()
+        offset=0
+        tail=b""
+        with lzma.LZMAFile(stream,"rb") as archive:
+            for chunk in iter(lambda:archive.read(CHUNK),b""):
+                end=offset+len(chunk)
+                require(end<=item["raw_bytes"],"decompressed data overrun")
+                if offset<len(head):
+                    data=chunk[:len(head)-offset]
+                    if data.count(0)!=len(data):
+                        head[offset:offset+len(data)]=data
+                if end>item["raw_bytes"]-16896:
+                    tail=(tail+chunk)[-16896:]
+                raw.update(chunk)
+                if write_chunk is not None:
+                    write_chunk(offset,chunk)
+                offset=end
+        require(offset==item["raw_bytes"] and raw.hexdigest()==item["raw_sha256"],"raw size or SHA-256 mismatch")
+        print(edition,"raw SHA-256 OK",raw.hexdigest(),flush=True)
+        inspect(head,tail,manifest,item)
+        print("PASS",edition,"both GPTs, Rockchip loaders, FAT copies, menu, both Images, 20 DTBs and ext4 superblock")
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("edition",nargs="?",default="both",choices=["pve","debian","both"])
+    parser.add_argument("--directory",type=Path,default=Path(__file__).resolve().parents[1]/"dist"/"R13-RC7.1")
+    args=parser.parse_args()
+    manifest=json.loads(regular(args.directory,"manifest.json").read_text())
+    require(manifest["board"]=="FriendlyElec NanoPi R76S" and manifest["soc"]=="RK3576","wrong target")
+    for edition in (("pve","debian") if args.edition=="both" else (args.edition,)):
+        verify(args.directory,manifest,edition)
+
+if __name__=="__main__":
+    try:
+        main()
+    except (ValueError,KeyError,IndexError,TypeError,struct.error,OSError,lzma.LZMAError,EOFError) as error:
+        sys.exit("Stopped: "+str(error))

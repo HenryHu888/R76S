@@ -1,0 +1,526 @@
+#!/usr/bin/python3
+"""R76S I/O evidence. No modeset, playback, bus transfer, line request, CEC transmission or address change."""
+import argparse
+import ctypes as C
+import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import runpy
+import select
+import signal
+import struct
+import sys
+import time
+
+SYS = Path("/sys")
+DT = Path("/proc/device-tree")
+PLATFORM = SYS / "bus/platform/devices"
+HDMI = "/usr/local/sbin/r76s-hdmi"
+RD = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+FPC = {
+    "uart6": ("serial6", "2ad90000.serial", "tty/ttyS6"),
+    "i2c4": ("i2c4", "2ac70000.i2c", "i2c-dev/i2c-4"),
+    "spi3": ("spi3", "2ad20000.spi", "spidev/spidev3.0"),
+}
+SPI_KEYS = "messages transfers bytes bytes_rx bytes_tx errors timedout".split()
+SCOPES = {
+    "inspect": "registration and current state only",
+    "display": "current progressive DRM mode and vblank clock only",
+    "audio": "existing HDMI stereo PCM playback pointers and rate only",
+    "cec": "addressed CEC query and successful reply on existing logical address only",
+    "gpio": "GPIO4_A3..A7 line ownership and direction only",
+    "i2c4": "existing I2C4 IRQ activity only",
+    "spi3": "existing SPI3 CS0 transfer counters only",
+    "adc": "specified SARADC samples and interrupt activity only",
+    "rng": "selected Rockchip hwrng read liveness only",
+}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def read(path):
+    return path.read_text("ascii", errors="replace").rstrip("\0\n ")
+
+
+def real(path):
+    try:
+        return path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+
+
+def under(path, parent):
+    source, target = real(path), real(parent)
+    return source is not None and target is not None and (source == target or target in source.parents)
+
+
+def device_ok(path):
+    node = Path("/dev") / path.name
+    return bool(node.is_char_device() and not node.is_symlink() and
+                read(path / "dev") == "%d:%d" % (os.major(node.stat().st_rdev), os.minor(node.stat().st_rdev)))
+
+
+def bound(dev, driver):
+    link = real(dev / "driver")
+    return link and link.name == driver
+
+
+def enabled(node):
+    return node.is_dir() and (not (node / "status").exists() or read(node / "status") in ("okay", "ok"))
+
+
+def header(profile):
+    prop = DT / "r76s-header"
+    mode = read(prop) if prop.exists() else ("uart6" if profile == "bsp" else "gpio")
+    require(mode in (*FPC, "gpio"), "unexpected header mode")
+    rows = {}
+    for name, (alias, platform, endpoint) in FPC.items():
+        address, kind = platform.split(".")
+        alias_path = read(DT / "aliases" / alias)
+        require(alias_path in (f"/{kind}@{address}", f"/soc/{kind}@{address}"), "unexpected FPC DT alias")
+        node = DT / alias_path.lstrip("/")
+        require(node.is_dir(), "FPC alias has no live DT node")
+        parent = PLATFORM / platform
+        dev = SYS / "class" / endpoint
+        rows[name] = dict(enabled=enabled(node), bound=bool(under(parent / "of_node", node)
+                          and real(parent / "driver") and under(dev / "device", parent) and device_ok(dev)))
+    expected = [mode] if mode != "gpio" else []
+    active = [name for name in FPC if rows[name]["enabled"]]
+    registered = [name for name in FPC if rows[name]["bound"]]
+    chips = [p.name for p in (SYS / "bus/gpio/devices").glob("gpiochip*")
+             if re.fullmatch(r"gpiochip\d+", p.name) and under(p, PLATFORM / "2ae40000.gpio") and device_ok(p)]
+    chip = chips[0] if len(chips) == 1 else None
+    return dict(mode=mode, controllers=rows, gpio4=chip,
+                coherent=active == registered == expected and (mode != "gpio" or bool(chip)))
+
+
+def line_status(fd, offset):
+    # GPIO_V2_GET_LINEINFO_IOCTL queries descriptor metadata without requesting the line.
+    require(3 <= offset <= 7, "outside FPC GPIO range")
+    data = bytearray(256)
+    struct.pack_into("=I", data, 64, offset)
+    fcntl.ioctl(fd, 0xc100b405, data, True)
+    number, attrs, flags = struct.unpack_from("=IIQ", data, 64)
+    require(number == offset and attrs <= 10 and flags & 12 != 12, "invalid GPIO v2 record")
+    return dict(offset=number, used=bool(flags & 1),
+                direction={0: "unknown", 4: "input", 8: "output"}[flags & 12])
+
+
+def irq(text, device, hwirq):
+    # GIC SPI numbers in the R76S DT are relative to interrupt 32.
+    lines = text.splitlines()
+    require(lines and lines[0].split() == [f"CPU{i}" for i in range(8)], "expected all 8 CPUs online")
+    rows = []
+    for line in lines[1:]:
+        fields = line.split()
+        if len(fields) == 13 and re.fullmatch(r"\d+:", fields[0]) and fields[9] in ("GICv2", "GICv3", "GIC-0") \
+                and fields[10:] == [str(hwirq), "Level", device] and all(x.isdigit() for x in fields[1:9]):
+            rows.append(sum(map(int, fields[1:9])))
+    require(len(rows) == 1, "missing or ambiguous controller IRQ")
+    return rows[0]
+
+
+def bus_snapshot(mode):
+    if mode == "i2c4":
+        return {"irq": irq(read(Path("/proc/interrupts")), "2ac70000.i2c", 124)}
+    dev = SYS / "bus/spi/devices/spi3.0"
+    require(under(dev, PLATFORM / "2ad20000.spi") and bound(dev, "spidev"), "unexpected SPI CS0 binding")
+    return {k: int(read(dev / "statistics" / k)) for k in SPI_KEYS}
+
+
+def bus_delta(mode, start, end):
+    keys = ("irq",) if mode == "i2c4" else SPI_KEYS
+    require(all(0 <= start[k] <= end[k] for k in keys), "counter reset or wrap")
+    diff = {k: end[k] - start[k] for k in keys}
+    if mode == "i2c4":
+        require(diff["irq"] > 0, "no I2C4 IRQ progress")
+    else:
+        require(diff["errors"] == diff["timedout"] == 0, "SPI error or timeout")
+        require(all(diff[k] > 0 for k in keys[:5]), "no bidirectional SPI activity")
+    return diff
+
+
+def fpc_test(args, report):
+    state = report["header"] = header(report["profile"])
+    require(state["coherent"] and state["mode"] == args.mode, "expected exclusive FPC selection and binding")
+    if args.mode == "gpio":
+        fd = os.open(Path("/dev") / state["gpio4"], RD)
+        try:
+            report["lines"] = [line_status(fd, n) for n in range(3, 8)]
+        finally:
+            os.close(fd)
+        return
+    start = report["before"] = bus_snapshot(args.mode)
+    time.sleep(args.seconds)
+    end = report["after"] = bus_snapshot(args.mode)
+    require(header(report["profile"]) == state, "FPC binding changed")
+    report["delta"] = bus_delta(args.mode, start, end)
+
+
+def adc_state():
+    parent = PLATFORM / "2ae00000.adc"
+    require(bound(parent, "rockchip-saradc"), "Rockchip SARADC driver absent")
+    nodes = [p for p in (SYS / "bus/iio/devices").glob("iio:device*")
+             if under(p, parent) and read(p / "name") == parent.name]
+    require(len(nodes) == 1, "expected one SARADC device")
+    return nodes[0], [n for n in range(8) if (nodes[0] / f"in_voltage{n}_raw").is_file()]
+
+
+def check_samples(codes, irq_delta, low, high):
+    require(len(codes) == 16 and all(0 <= v <= 4095 for v in codes), "invalid 12-bit conversion")
+    require(irq_delta >= len(codes), "missing SARADC interrupts")
+    require(all(low <= v <= high for v in codes), "outside supplied reference range")
+
+
+def adc_test(args, report):
+    path, available = adc_state()
+    require(args.channel in available, "channel unavailable")
+    report.update(channel=args.channel, codes=[], reference_codes=args.reference)
+    start = irq(read(Path("/proc/interrupts")), "2ae00000.adc", 156)
+    for _ in range(16):
+        report["codes"].append(int(read(path / f"in_voltage{args.channel}_raw")))
+        time.sleep(0.05)
+    report["irq_delta"] = irq(read(Path("/proc/interrupts")), "2ae00000.adc", 156) - start
+    require(adc_state() == (path, available), "SARADC binding changed")
+    check_samples(report["codes"], report["irq_delta"], *(args.reference or (0, 4095)))
+
+
+def provider():
+    dev = PLATFORM / "2a410000.rng"
+    names = {"rockchip,rk3576-rng": "rockchip-rng", "rockchip,rkrng": "rockchip"}
+    require(bound(dev, "rockchip-rng"), "Rockchip RNG driver absent")
+    name = names.get(read(dev / "of_node/compatible").split("\0")[0])
+    misc = SYS / "class/misc/hw_random"
+    require(name and read(misc / "rng_current") == name, "current provider is not the onboard RNG")
+    node = Path("/dev/hwrng")
+    require(node.is_char_device() and not node.is_symlink() and node.stat().st_rdev == os.makedev(10, 183)
+            and read(misc / "dev") == "10:183", "unexpected hwrng node")
+    return name
+
+
+def read_rng(fd):
+    # Liveness only. Never export the bytes or their digest.
+    finish = time.monotonic() + 5
+    block = bytearray()
+    while len(block) < 4096:
+        require(time.monotonic() < finish, "hwrng read deadline")
+        try:
+            chunk = os.read(fd, 4096 - len(block))
+        except BlockingIOError:
+            time.sleep(0.01)
+            continue
+        require(chunk, "short hwrng read")
+        block.extend(chunk)
+    require(len(block) == 4096 and block[:2048] != block[2048:], "stuck hwrng output")
+    return len(block)
+
+
+def rng_test(report):
+    name = report["provider"] = provider()
+    fd = os.open("/dev/hwrng", RD)
+    try:
+        require(os.fstat(fd).st_rdev == os.makedev(10, 183), "hwrng device changed")
+        report["bytes_read"] = read_rng(fd)
+    finally:
+        os.close(fd)
+    require(name == provider(), "hwrng provider changed")
+
+
+def hdmi_state(helper):
+    devices = [p for p in (SYS / "class/drm").glob("card*-HDMI-A-*")
+               if re.fullmatch(r"card\d+-HDMI-A-\d+", p.name) and
+               under(p, PLATFORM / "display-subsystem")]
+    require(len(devices) == 1, "expected one onboard HDMI connector")
+    return helper["read_connector"](devices[0])
+
+
+def hdmi_audio(helper):
+    return [dev for dev in helper["audio_devices"](Path("/proc/asound"))
+            if under(SYS / "class/sound" / ("card" + dev[3:].split(",")[0]), PLATFORM / "hdmi-sound")]
+
+
+def read_sequence(helper, entry):
+    lib = C.CDLL("libdrm.so.2")
+    card = entry["connector"].split("-")[0]
+    fd = os.open("/dev/dri/" + card, RD)
+
+    def get(kind, ident, prop):
+        fetch = getattr(lib, "drmModeGet" + kind + ("Current" if kind == "Connector" else ""))
+        free = getattr(lib, "drmModeFree" + kind)
+        fetch.argtypes = [C.c_int, C.c_uint32]
+        fetch.restype = C.POINTER(helper[kind])
+        free.argtypes = [fetch.restype]
+        free.restype = None
+        obj = fetch(fd, ident)
+        require(obj, "DRM topology unavailable")
+        try:
+            value = getattr(obj.contents, prop)
+            require(value, "inactive display pipeline")
+            return value
+        finally:
+            free(obj)
+
+    try:
+        encoder = get("Connector", entry["connector_id"], "encoder_id")
+        crtc = get("Encoder", encoder, "crtc_id")
+        seq, ns = C.c_uint64(), C.c_uint64()
+        fetch = lib.drmCrtcGetSequence
+        fetch.argtypes = [C.c_int, C.c_uint32, C.POINTER(C.c_uint64), C.POINTER(C.c_uint64)]
+        fetch.restype = C.c_int
+        require(fetch(fd, crtc, C.byref(seq), C.byref(ns)) == 0 and ns.value, "vblank sequence unavailable")
+        return dict(crtc=crtc, sequence=seq.value, ns=ns.value)
+    finally:
+        os.close(fd)
+
+
+def scan_progress(start, end, hz, elapsed):
+    delta = end["sequence"] - start["sequence"]
+    seconds = (end["ns"] - start["ns"]) / 1e9
+    require(start["crtc"] == end["crtc"] and delta > 1 and seconds > 0, "inactive or changed CRTC")
+    require(abs(seconds - elapsed) <= 0.1 * elapsed, "stale vblank timestamps")
+    require(abs(delta - hz * seconds) <= max(2, hz * seconds * 0.05), "vblank frequency mismatch")
+    return dict(vblanks=delta, elapsed=round(seconds, 4), measured_hz=round(delta / seconds, 4))
+
+
+def pcm_fields(status, params, rate):
+    def field(rows, label, pattern):
+        found = re.findall(r"(?m)^" + label + r"[ \t]*:[ \t]*(" + pattern + r")[ \t]*$", rows)
+        require(len(found) == 1, "missing or unexpected PCM " + label)
+        return found[0]
+
+    field(status, "state", "RUNNING")
+    owner = field(status, "owner_pid", r"\d+")
+    trigger = field(status, "trigger_time", r"\d+\.\d+")
+    require(int(owner) > 0 and float(trigger) > 0, "missing PCM stream identity")
+    fmt = field(params, "format", "S16_LE|S24_LE|S24_3LE|S32_LE")
+    field(params, "channels", "2")
+    field(params, "rate", str(rate) + r"(?: \(" + str(rate) + r"/1\))?")
+    row = dict(rate=rate, format=fmt, hw=int(field(status, "hw_ptr", r"\d+")),
+               app=int(field(status, "appl_ptr", r"\d+")))
+    if "xrun_counter" in status:
+        row["xruns"] = int(field(status, "xrun_counter", r"\d+"))
+    return row, (owner, trigger, params)
+
+
+def pcm(outputs, rate):
+    streams = []
+    for device in outputs:
+        card, number = device[3:].split(",")
+        for path in Path(f"/proc/asound/card{card}/pcm{number}p").glob("sub*"):
+            if not re.fullmatch("sub[0-9]+", path.name):
+                continue
+            text = read(path / "status")
+            if re.search(r"(?m)^state:[ \t]*RUNNING$", text):
+                row, key = pcm_fields(text, read(path / "hw_params"), rate)
+                streams.append((dict(row, device=device, sub=path.name), key))
+    require(len(streams) == 1, "expected one already-running HDMI PCM")
+    return streams[0]
+
+
+def pcm_progress(start, end, elapsed):
+    a, old = start
+    b, new = end
+    require(old == new and a["device"] == b["device"] and a["sub"] == b["sub"], "PCM restarted or changed")
+    require(b.get("xruns") == a.get("xruns"), "PCM XRUN or counter change")
+    frames = b["hw"] - a["hw"]
+    require(frames > 0 and b["app"] > a["app"], "PCM stalled")
+    require(abs(frames / elapsed - a["rate"]) <= 0.1 * a["rate"], "PCM hardware rate mismatch")
+    return dict(hw_frames=frames, app_frames=b["app"] - a["app"], measured_rate=round(frames / elapsed, 2))
+
+
+def cec_devices():
+    return [Path("/dev") / dev.name for dev in (SYS / "bus/cec/devices").glob("cec*")
+            if re.fullmatch(r"cec\d+", dev.name) and under(dev, PLATFORM / "27da0000.hdmi") and device_ok(dev)]
+
+
+def local_addresses(fd):
+    data = bytearray(92)
+    fcntl.ioctl(fd, 0x805c6103, data, True)  # CEC_ADAP_G_LOG_ADDRS
+    mask, _, count = struct.unpack_from("=HBB", data, 4)
+    require(1 <= count <= 4 and 0 < mask < 0x8000 and mask.bit_count() == count,
+            "CEC logical address must already be assigned")
+    return mask
+
+
+def cec_pair(data, local, pending):
+    # Accept only incoming directed queries and successful local responses.
+    tx, rx, length, _, _, _, msg, _, rx_status, tx_status, arb, nack, low, err = struct.unpack(
+        "=QQIIII16sBBBBBBB1x", data)
+    src, dest = divmod(msg[0], 16)
+    if 15 in (src, dest) or not 2 <= length <= 3:
+        return None
+    if length == 2 and msg[1] in (0x9f, 0x8f) and rx_status == 1 and not tx_status and rx \
+            and local & (1 << dest) and not local & (1 << src):
+        pending[dest, src, {0x9f: 0x9e, 0x8f: 0x90}[msg[1]]] = rx
+    if length == 3 and tx_status == 1 and not (rx_status or arb or nack or low or err):
+        first = pending.pop((src, dest, msg[1]), None)
+        if first and 0 < tx - first <= 2_000_000_000:
+            if msg[1] == 0x9e and msg[2] in (4, 5, 6):
+                return "version"
+            if msg[1] == 0x90 and msg[2] <= 3:
+                return "power_status"
+    return None
+
+
+def cec_test(helper, entry, seconds, report):
+    devices = cec_devices()
+    require(len(devices) == 1, "expected one onboard CEC adapter")
+    fd = os.open(devices[0], RD)
+    try:
+        info = helper["cec_info"](fd)
+        require(helper["matches_cec"](entry, [info]), "CEC adapter and sink mismatch")
+        local = local_addresses(fd)
+        # CEC_MODE_MONITOR + NO_INITIATOR applies to this descriptor only.
+        # No MONITOR_ALL, MONITOR_PIN, adapter reconfiguration or transmit ioctls.
+        fcntl.ioctl(fd, 0x40046109, struct.pack("=I", 0xe0))
+        mode = bytearray(4)
+        fcntl.ioctl(fd, 0x80046108, mode, True)
+        require(struct.unpack("=I", mode)[0] == 0xe0, "passive CEC monitor unavailable")
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        pending = {}
+        counts = report["pairs"] = {"version": 0, "power_status": 0}
+        deadline = time.monotonic() + seconds
+        while (left := deadline - time.monotonic()) > 0:
+            for _, flags in poll.poll(int(left * 1000) + 1):
+                require(flags == select.POLLIN, "CEC monitor interrupted")
+                buf = bytearray(56)
+                try:
+                    fcntl.ioctl(fd, 0xc0386106, buf, True)  # CEC_RECEIVE
+                except BlockingIOError:
+                    continue
+                pair = cec_pair(buf, local, pending)
+                if pair:
+                    counts[pair] += 1
+        require(local_addresses(fd) == local and helper["cec_info"](fd) == info, "CEC adapter state changed")
+        require(any(counts.values()), "no successful directed CEC exchange observed")
+    finally:
+        os.close(fd)
+
+
+def hdmi_test(args, report):
+    helper = runpy.run_path(HDMI)
+    entry = report["hdmi"] = hdmi_state(helper)
+    outputs = hdmi_audio(helper)
+    require(helper["meets"](entry, outputs, args.require_4k60, args.mode == "audio"),
+            "HDMI connection, mode, EDID or capabilities unavailable")
+    if args.mode == "cec":
+        cec_test(helper, entry, args.seconds, report)
+    elif args.mode == "display":
+        require(not entry["active"]["interlaced"], "progressive mode required")
+        start = report["before"] = read_sequence(helper, entry)
+        t0 = time.monotonic()
+        time.sleep(args.seconds)
+        end = report["after"] = read_sequence(helper, entry)
+        report["delta"] = scan_progress(start, end, entry["active"]["hz"], time.monotonic() - t0)
+    else:
+        start = pcm(outputs, args.rate)
+        report["before"] = start[0]
+        t0 = time.monotonic()
+        time.sleep(args.seconds)
+        end = pcm(outputs, args.rate)
+        report["after"] = end[0]
+        report["delta"] = pcm_progress(start, end, time.monotonic() - t0)
+    require(hdmi_state(helper) == entry, "HDMI endpoint or timing changed")
+
+
+def inspect(report):
+    helper = runpy.run_path(HDMI)
+    checks = {
+        "header": lambda: header(report["profile"]),
+        "hdmi": lambda: hdmi_state(helper),
+        "hdmi_pcm_devices": lambda: hdmi_audio(helper),
+        "cec_adapter_count": lambda: len(cec_devices()),
+        "adc_channels": lambda: adc_state()[1],
+        "rng_provider": provider,
+    }
+    report["unavailable"] = []
+    for label, query in checks.items():
+        try:
+            report[label] = query()
+        except (ValueError, OSError, RuntimeError):
+            report[label] = None
+            report["unavailable"].append(label)
+    report["status"] = "observed"
+
+
+def check_args(args):
+    require(2 <= args.seconds <= 120, "use 2..120 seconds")
+    require(not args.require_4k60 or args.mode == "display", "--require-4k60 is for display")
+    require((args.mode == "audio") == (args.rate is not None), "use --rate only and always for audio")
+    require((args.mode == "adc") == (args.channel is not None), "use --channel only and always for adc")
+    if args.reference:
+        require(args.mode == "adc" and 0 <= args.reference[0] <= args.reference[1] <= 4095,
+                "adc --reference requires a closed interval in 0..4095")
+
+
+def verify(args, report):
+    check_args(args)
+    require(os.geteuid() == 0, "run as root")
+    ids = set((DT / "compatible").read_bytes().split(b"\0"))
+    require(b"rockchip,rk3576" in ids and ids & {b"friendlyarm,nanopi-r76s", b"friendlyelec,nanopi-r76s"},
+            "NanoPi R76S required")
+    profile = re.findall(r"\br76s\.profile=(stock|turbo|open|bsp)\b", read(Path("/proc/cmdline")))
+    require(len(profile) == 1, "unknown R76S profile")
+    report.update(profile=profile[0], scope=SCOPES[args.mode])
+    if args.mode == "inspect":
+        return inspect(report)
+    if args.mode == "rng":
+        rng_test(report)
+    elif args.mode == "adc":
+        adc_test(args, report)
+    elif args.mode in ("gpio", "i2c4", "spi3"):
+        fpc_test(args, report)
+    else:
+        hdmi_test(args, report)
+    report["status"] = "observed" if args.mode == "gpio" else "evidence-matched"
+
+
+def stop(signum, frame):
+    raise InterruptedError()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=SCOPES, nargs="?", default="inspect")
+    parser.add_argument("--seconds", type=int, default=10, help="2..120 for observing prepared traffic")
+    parser.add_argument("--rate", type=int, choices=(44100, 48000), help="existing stereo PCM rate")
+    parser.add_argument("--require-4k60", action="store_true")
+    parser.add_argument("--channel", type=int, choices=range(8), help="one SARADC channel")
+    parser.add_argument("--reference", type=int, nargs=2, metavar=("LOW", "HIGH"), help="known input code range")
+    parser.add_argument("--out", type=Path, required=True, help="new JSON report")
+    args = parser.parse_args()
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGALRM):
+        signal.signal(sig, stop)
+    report = dict(schema=1, mode=args.mode, status="failed", kernel=os.uname().release,
+                  utc=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"))
+    with args.out.open("x") as stream:
+        try:
+            signal.alarm(min(120, max(0, args.seconds)) + 15)
+            verify(args, report)
+        except ValueError as exc:
+            report["error"] = str(exc)
+        except (OSError, RuntimeError, TypeError, KeyError, AttributeError, struct.error, KeyboardInterrupt) as exc:
+            report["error"] = type(exc).__name__ + " while observing local evidence"
+        finally:
+            signal.alarm(0)
+            json.dump(report, stream, indent=2, allow_nan=False)
+            stream.write("\n")
+    print(report["mode"], report["status"], report.get("error", report.get("scope", "")))
+    return int(report["status"] == "failed")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except OSError as exc:
+        raise SystemExit(exc.strerror)

@@ -1,0 +1,275 @@
+--- a/drivers/iommu/rockchip-iommu.c
++++ b/drivers/iommu/rockchip-iommu.c
+@@ -116,6 +116,7 @@
+ 	int num_clocks;
+ 	bool reset_disabled;
+ 	bool iommu_enabled;
++	bool npu_quiescent; /* true only after every bank finished shutdown */
+ 	spinlock_t fault_lock;
+ 	iommu_fault_handler_t fault_handler;
+ 	void *fault_handler_token;
+@@ -396,6 +397,9 @@
+ 		 * transaction in flight, so it is already quiescent.  Skip it
+ 		 * rather than treating it as "not stalled."
+ 		 */
++		/* A retry can find only a subset of banks still paging. */
++		if (iommu->domains && !(status & RK_MMU_STATUS_PAGING_ENABLED))
++			continue;
+ 		if ((status & RK_MMU_STATUS_PAGE_FAULT_ACTIVE) &&
+ 		    !(status & RK_MMU_STATUS_STALL_ACTIVE) &&
+ 		    (status & RK_MMU_STATUS_IDLE))
+@@ -438,8 +442,8 @@
+ 	if (rk_iommu_is_stall_active(iommu))
+ 		return 0;
+ 
+-	/* Stall can only be enabled if paging is enabled */
+-	if (!rk_iommu_is_paging_enabled(iommu))
++	/* For the combined NPU, check each bank separately below. */
++	if (!iommu->domains && !rk_iommu_is_paging_enabled(iommu))
+ 		return 0;
+ 
+ 	/*
+@@ -464,6 +468,9 @@
+ 	for (i = 0; i < iommu->num_mmu; i++) {
+ 		u32 status = rk_iommu_read(iommu->bases[i], RK_MMU_STATUS);
+ 
++		/* A retry can find only a subset of banks still paging. */
++		if (iommu->domains && !(status & RK_MMU_STATUS_PAGING_ENABLED))
++			continue;
+ 		if ((status & RK_MMU_STATUS_PAGE_FAULT_ACTIVE) &&
+ 		    !(status & RK_MMU_STATUS_STALL_ACTIVE) &&
+ 		    (status & RK_MMU_STATUS_IDLE))
+@@ -482,18 +489,47 @@
+ 	return ret;
+ }
+ 
++/*
++ * The last NPU bank can acknowledge an operation after its peers. Neither
++ * !all_enabled nor !all_stalled proves that every bank is clear. Never
++ * sample this state without the parent clocks and both power domains.
++ */
++static bool rk_iommu_npu_all_clear(struct rk_iommu *iommu, u32 mask)
++{
++	int i;
++
++	for (i = 0; i < iommu->num_mmu; i++)
++		if (rk_iommu_read(iommu->bases[i], RK_MMU_STATUS) & mask)
++			return false;
++	return true;
++}
++
++static bool rk_iommu_stall_released(struct rk_iommu *iommu)
++{
++	if (!iommu->domains)
++		return !rk_iommu_is_stall_active(iommu);
++	return rk_iommu_npu_all_clear(iommu, RK_MMU_STATUS_STALL_ACTIVE);
++}
++
++static bool rk_iommu_paging_disabled(struct rk_iommu *iommu)
++{
++	if (!iommu->domains)
++		return !rk_iommu_is_paging_enabled(iommu);
++	return rk_iommu_npu_all_clear(iommu, RK_MMU_STATUS_PAGING_ENABLED);
++}
++
+ static int rk_iommu_disable_stall(struct rk_iommu *iommu)
+ {
+ 	int ret, i;
+ 	bool val;
+ 
+-	if (!rk_iommu_is_stall_active(iommu))
++	if (rk_iommu_stall_released(iommu))
+ 		return 0;
+ 
+ 	rk_iommu_command(iommu, RK_MMU_CMD_DISABLE_STALL);
+ 
+-	ret = readx_poll_timeout(rk_iommu_is_stall_active, iommu, val,
+-				 !val, RK_MMU_POLL_PERIOD_US,
++	ret = readx_poll_timeout(rk_iommu_stall_released, iommu, val,
++				 val, RK_MMU_POLL_PERIOD_US,
+ 				 RK_MMU_POLL_TIMEOUT_US);
+ 	if (ret)
+ 		for (i = 0; i < iommu->num_mmu; i++)
+@@ -529,13 +565,13 @@
+ 	int ret, i;
+ 	bool val;
+ 
+-	if (!rk_iommu_is_paging_enabled(iommu))
++	if (rk_iommu_paging_disabled(iommu))
+ 		return 0;
+ 
+ 	rk_iommu_command(iommu, RK_MMU_CMD_DISABLE_PAGING);
+ 
+-	ret = readx_poll_timeout(rk_iommu_is_paging_enabled, iommu, val,
+-				 !val, RK_MMU_POLL_PERIOD_US,
++	ret = readx_poll_timeout(rk_iommu_paging_disabled, iommu, val,
++				 val, RK_MMU_POLL_PERIOD_US,
+ 				 RK_MMU_POLL_TIMEOUT_US);
+ 	if (ret)
+ 		for (i = 0; i < iommu->num_mmu; i++)
+@@ -570,9 +606,15 @@
+ 
+ 	rk_iommu_command(iommu, RK_MMU_CMD_FORCE_RESET);
+ 
+-	ret = readx_poll_timeout(rk_iommu_is_reset_done, iommu, val,
+-				 val, RK_MMU_FORCE_RESET_TIMEOUT_US,
+-				 RK_MMU_POLL_TIMEOUT_US);
++	/* The NPU uses a 100 us interval with a 100 ms reset deadline. */
++	if (iommu->domains)
++		ret = readx_poll_timeout(rk_iommu_is_reset_done, iommu, val,
++					 val, RK_MMU_POLL_PERIOD_US,
++					 RK_MMU_FORCE_RESET_TIMEOUT_US);
++	else
++		ret = readx_poll_timeout(rk_iommu_is_reset_done, iommu, val,
++					 val, RK_MMU_FORCE_RESET_TIMEOUT_US,
++					 RK_MMU_POLL_TIMEOUT_US);
+ 	if (ret) {
+ 		dev_err(iommu->dev, "FORCE_RESET command timed out\n");
+ 		return ret;
+@@ -1057,14 +1099,61 @@
+ 	return clk_bulk_enable(iommu->num_clocks, iommu->clocks);
+ }
+ 
++/*
++ * Only the RK3576 dual-domain NPU needs a distinct quiescence handshake.
++ * Preserve the mapping until every bank has acknowledged paging off and
++ * stall release. If an operation fails, PM must retain the powered links
++ * and the consumer must reject new jobs until a later retry succeeds.
++ */
++static int rk_iommu_npu_disable(struct rk_iommu *iommu)
++{
++	int i, ret;
++
++	WRITE_ONCE(iommu->iommu_enabled, false);
++	ret = rk_iommu_enable_stall(iommu);
++	if (ret)
++		return ret;
++	ret = rk_iommu_disable_paging(iommu);
++	if (ret)
++		return ret;
++	ret = rk_iommu_disable_stall(iommu);
++	if (ret)
++		return ret;
++	if (!rk_iommu_npu_all_clear(iommu, RK_MMU_STATUS_PAGING_ENABLED |
++				     RK_MMU_STATUS_STALL_ACTIVE)) {
++		dev_err(iommu->dev, "NPU MMU failed to stay quiescent\n");
++		return -EIO;
++	}
++	for (i = 0; i < iommu->num_mmu; i++) {
++		rk_iommu_write(iommu->bases[i], RK_MMU_INT_MASK, 0);
++		rk_iommu_write(iommu->bases[i], RK_MMU_DTE_ADDR, 0);
++	}
++	/* Flush posted register writes before dropping the clocks. */
++	if (!rk_iommu_is_reset_done(iommu)) {
++		dev_err(iommu->dev, "NPU MMU still holds a DTE\n");
++		return -EIO;
++	}
++	return 0;
++}
++
+ /* Must be called with iommu powered on and attached */
+ static int rk_iommu_disable(struct rk_iommu *iommu)
+ {
+ 	int i, ret;
+ 
++	if (iommu->domains)
++		WRITE_ONCE(iommu->npu_quiescent, false);
+ 	ret = rk_iommu_enable_clocks(iommu);
+ 	if (ret)
+ 		return ret;
++
++	if (iommu->domains) {
++		ret = rk_iommu_npu_disable(iommu);
++		clk_bulk_disable(iommu->num_clocks, iommu->clocks);
++		if (!ret)
++			smp_store_release(&iommu->npu_quiescent, true);
++		return ret;
++	}
+ 
+ 	rk_iommu_enable_stall(iommu);
+ 	rk_iommu_disable_paging(iommu);
+@@ -1086,6 +1175,10 @@
+ 	int ret, i;
+ 	u32 auto_gate;
+ 
++	if (iommu->domains) {
++		WRITE_ONCE(iommu->npu_quiescent, false);
++		WRITE_ONCE(iommu->iommu_enabled, false);
++	}
+ 	ret = rk_iommu_enable_clocks(iommu);
+ 	if (ret)
+ 		return ret;
+@@ -1111,11 +1204,22 @@
+ 	}
+ 
+ 	ret = rk_iommu_enable_paging(iommu);
+-	if (!ret)
++	if (!ret && !iommu->domains)
+ 		WRITE_ONCE(iommu->iommu_enabled, true);
+ 
+ out_disable_stall:
+-	rk_iommu_disable_stall(iommu);
++	if (iommu->domains) {
++		int release = rk_iommu_disable_stall(iommu);
++
++		if (!ret)
++			ret = release;
++		if (!ret && !rk_iommu_is_paging_enabled(iommu))
++			ret = -EIO;
++		if (!ret)
++			WRITE_ONCE(iommu->iommu_enabled, true);
++	} else {
++		rk_iommu_disable_stall(iommu);
++	}
+ out_disable_clocks:
+ 	clk_bulk_disable(iommu->num_clocks, iommu->clocks);
+ 	return ret;
+@@ -1458,6 +1562,15 @@
+ }
+ EXPORT_SYMBOL_GPL(rockchip_iommu_is_enabled);
+ 
++/* Read-only completion, safe even after PM has already gated both cores. */
++bool rockchip_iommu_npu_quiescent(struct device *dev)
++{
++	struct rk_iommu *iommu = rk_iommu_from_dev_checked(dev);
++
++	return iommu && iommu->domains && smp_load_acquire(&iommu->npu_quiescent);
++}
++EXPORT_SYMBOL_GPL(rockchip_iommu_npu_quiescent);
++
+ /*
+  * True when @dev's MMU is attached to a paging domain but translation is not
+  * enabled, for example after an enable that timed out on stall or paging.
+@@ -1867,6 +1980,9 @@
+ 	if (iommu->domain == &rk_identity_domain)
+ 		return 0;
+ 
++	/* -EBUSY keeps the domain links active and allows a later retry. */
++	if (iommu->domains)
++		return rk_iommu_disable(iommu) ? -EBUSY : 0;
+ 	return rk_iommu_disable(iommu);
+ }
+ 
+--- a/include/soc/rockchip/rockchip_iommu.h
++++ b/include/soc/rockchip/rockchip_iommu.h
+@@ -17,6 +17,8 @@
+ int rockchip_iommu_enable(struct device *dev);
+ int rockchip_iommu_disable(struct device *dev);
+ bool rockchip_iommu_is_enabled(struct device *dev);
++/* RK3576 dual-domain NPU only. No MMIO or runtime PM operations. */
++bool rockchip_iommu_npu_quiescent(struct device *dev);
+ bool rockchip_iommu_translation_lost(struct device *dev);
+ int rockchip_iommu_force_reset(struct device *dev);
+ void rockchip_iommu_mask_irq(struct device *dev);
+@@ -40,6 +42,11 @@
+ }
+ 
+ static inline bool rockchip_iommu_is_enabled(struct device *dev)
++{
++	return false;
++}
++
++static inline bool rockchip_iommu_npu_quiescent(struct device *dev)
+ {
+ 	return false;
+ }

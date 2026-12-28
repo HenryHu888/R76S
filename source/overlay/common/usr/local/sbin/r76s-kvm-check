@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+[[ -c /dev/kvm ]] || { echo '/dev/kvm missing, check EL2 in the boot log' >&2; exit 1; }
+out=$(mktemp)
+trap 'rm -f "$out"' EXIT
+timeout --kill-after=3s 45s qemu-system-aarch64 \
+    -machine virt,accel=kvm,gic-version=host -cpu host -m 128M -smp 1 \
+    -nodefaults -no-user-config -display none -serial stdio -monitor none \
+    -kernel /usr/local/libexec/r76s/kvm-guest.bin </dev/null > "$out"
+cat "$out"
+grep -qx R76S-KVM-GUEST-OK "$out"

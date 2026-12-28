@@ -1,0 +1,40 @@
+#!/bin/bash
+# Install a normal, upgradeable Debian revision in the isolated image only.
+set -euo pipefail
+root=${1:?offline image root}
+[[ $(realpath -e "$root") == "$root" && -f $root/etc/debian_version ]]
+case $root in
+    /build/images/debian-root|/build/images/pve-root|/build/r13-vdec/.verify.*/root) ;;
+    *) echo 'Expected staged image root or private V4L2 test root' >&2; exit 2 ;;
+esac
+stage=/build/r13-vdec/stage
+pkg=gstreamer1.0-plugins-bad
+base=1.26.2-3+deb13u4
+revision=$base+0r76s1
+deb=${pkg}_${revision}_arm64.deb
+(cd "$stage"; sha256sum --strict -c SHA256SUMS)
+(cd /repo; sha256sum --strict -c "$stage/INPUTS.sha256")
+# shellcheck disable=SC2016
+old=$(chroot "$root" dpkg-query -W -f='${Version}' "$pkg")
+test -z "$(chroot "$root" dpkg --verify "$pkg")"
+plugins=$root/usr/lib/aarch64-linux-gnu/gstreamer-1.0
+echo "91a19cc72a6894aedeb6692b58abd539bf6beae1cd104ec2aec9b37877409d69  $plugins/libgstonnx.so" | sha256sum --strict -c -
+if [[ $old == "$base" ]]; then
+    echo "607ea40f4692eb25a6fee0ccdd815957b4fac4728562b478ba4efbed4103ced4  $plugins/libgstv4l2codecs.so" | sha256sum --strict -c -
+    tmp=$(mktemp -d "$root/tmp/r76s-vdec.XXXXXXXX")
+    trap 'rm -rf -- "$tmp"' EXIT
+    install -m644 "$stage/$deb" "$tmp/"
+    chroot "$root" dpkg --install "/tmp/${tmp##*/}/$deb"
+elif [[ $old != "$revision" ]]; then
+    echo "Review the V4L2 fix against GStreamer update $old before staging" >&2
+    exit 1
+fi
+(cd "$root"; sha256sum --strict -c "$stage/PLUGINS.sha256")
+test -z "$(chroot "$root" dpkg --verify "$pkg")"
+install -Dm755 "$stage/vdec-dmabuf" "$root/usr/local/libexec/r76s/vdec-dmabuf"
+install -Dm755 /repo/scripts/vdec-check "$root/usr/local/sbin/r76s-vdec-check"
+doc=$root/usr/share/doc/r76s/vdec
+install -d "$doc"
+install -m644 /repo/build/rk3576-vdec/{*.patch,sources.json,sources.lock,build-plugin} \
+    /repo/tests/vdec-dmabuf.c "$stage/PLUGINS.sha256" "$doc/"
+echo "PASS $pkg $revision installed, ONNX plugin unchanged"

@@ -1,0 +1,73 @@
+#!/usr/bin/python3
+"""Install RK3576 MMU runtime links and quiescence checks on pinned Cooluc sources."""
+import hashlib
+from pathlib import Path
+import subprocess
+import tempfile
+
+driver = Path("drivers/iommu/rockchip-iommu.c")
+header = Path("include/soc/rockchip/rockchip_iommu.h")
+folder = Path(__file__).resolve().parents[1] / "build/rk3576-npu"
+patch = folder / "iommu.patch"
+shutdown = folder / "iommu-quiesce.patch"
+suspend = folder / "iommu-suspend.patch"
+before = "a7a9f3620ee155ada224b66aafd0d99f8fd069e2905fbb4a8fcda6cedacd6171"
+trial = "9e14841c113acfbd408de8269ae1e684977e519be020ee9005673f5875fb902a"
+linked = "d2c7962a1196452277adbd2fe28780a4a0c3b08770602624358acff1b3de9ea9"
+patch_sha = "6e29fb93ce98383f5c001e1d846eb55f45a7d0184d5afd6d8f371426e736e8e1"
+header_before = "7860bd31e20ff92ab61343751d292e466e4aa95b49d9a6da5d874851a26f7598"
+header_after = "3c11a19eb50666626e24e2c91f8ed99c39db86ffe3333d29f1b6652ad6c24731"
+after = "ef833b1e7e73a829467d4c0c0e59313a6cd93230c3219ee73ae25313477ca864"
+suspend_sha = "b8a55a8ecce2136e3254142f0aad3e302a0a65b6ea82d8368d8becafc337a807"
+quiesced = "f1cf20e41a79baecde1cae13222230f7728ac14ba35810e3b673a2c1388ee045"
+shutdown_sha = "b2c0910ef8882d1a28913fbf4328c7316fc50031f325771d572d2fbbc76d518e"
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def apply(root, filename, path, expected):
+    subprocess.run(["git", "apply", "--whitespace=error", "--include=" + str(path),
+                    filename], cwd=root, check=True)
+    if digest((root/path).read_bytes()) != expected:
+        raise SystemExit("Unexpected RK3576 MMU result for " + str(path))
+
+
+if (digest(patch.read_bytes()) != patch_sha or digest(shutdown.read_bytes()) != shutdown_sha or
+        digest(suspend.read_bytes()) != suspend_sha):
+    raise SystemExit("Unexpected RK3576 IOMMU patch")
+body = driver.read_bytes()
+declaration = header.read_bytes()
+if digest(body) == trial:
+    # Normalize the alternate IOMMU source in memory. Verify the pinned
+    # input before applying the patches or writing the cached sources.
+    body = body.replace(b"#include <linux/pm_domain.h>\n", b"")
+    start = body.index(b"\t/*\n\t * The four-bank RK3576 NPU IOMMU")
+    stop = body.index(b"\terr = clk_bulk_prepare(iommu->num_clocks", start)
+    body = body[:start] + body[stop:]
+if digest(body) not in (before, linked, quiesced, after):
+    raise SystemExit("Unexpected Cooluc IOMMU source")
+if digest(declaration) not in (header_before, header_after):
+    raise SystemExit("Unexpected Cooluc IOMMU header")
+
+# Also handle an interrupted build which wrote just one of the two files.
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    for filename, data in ((driver, body), (header, declaration)):
+        (root/filename).parent.mkdir(parents=True, exist_ok=True)
+        (root/filename).write_bytes(data)
+    if digest(body) == before:
+        apply(root, patch, driver, linked)
+    if digest(body) in (before, linked):
+        apply(root, shutdown, driver, quiesced)
+    if digest(body) != after:
+        apply(root, suspend, driver, after)
+    if digest(declaration) != header_after:
+        apply(root, shutdown, header, header_after)
+    for filename in (header, driver):
+        result = (root/filename).read_bytes()
+        if result != filename.read_bytes():
+            filename.write_bytes(result)
+
+print("RK3576 dual-domain IOMMU and quiescence verified", after)

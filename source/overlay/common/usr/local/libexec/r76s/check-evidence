@@ -1,0 +1,56 @@
+#!/usr/bin/python3
+"""Checks shared by the R76S inventory tool and image acceptance tests."""
+import json
+from pathlib import Path
+import stat
+import sys
+
+
+def online_cpus(value):
+    # /sys/devices/system/cpu/online is independent of this process's cpuset.
+    cpus = set()
+    try:
+        for span in value.split(","):
+            first, bar, last = span.partition("-")
+            if not first.isdecimal() or (bar and not last.isdecimal()):
+                return False
+            lo, hi = int(first), int(last or first)
+            if not 0 <= lo <= hi < 8 or cpus.intersection(range(lo,hi+1)):
+                return False
+            cpus.update(range(lo,hi+1))
+    except ValueError:
+        return False
+    return cpus == set(range(8))
+
+
+def hostid_ok(path, libc_id):
+    try:
+        file = Path(path)
+        st = file.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size != 4:
+            return False
+        data = file.read_bytes()
+    except OSError:
+        return False
+    value = int.from_bytes(data,sys.byteorder)
+    return len(data) == 4 and value != 0 and libc_id == f"{value:08x}"
+
+
+def fio_result(output):
+    """Require direct, fully verified writes. Fio separates verify in newer JSON."""
+    try:
+        job, = json.loads(output)["jobs"]
+        opts = job["job options"]
+        if (job["jobname"] != "r76s" or type(job["error"]) is not int or job["error"] != 0
+                or any(opts[k] != v for k,v in {
+                    "direct":"1","rw":"write","verify":"crc32c","do_verify":"1",
+                    "verify_fatal":"1","end_fsync":"1","ioengine":"libaio"}.items())):
+            return False
+        size = 256 * 1024**2
+        write = job["write"]["io_bytes"]
+        read = job["read"]["io_bytes"]
+        verify = job.get("verify",{}).get("io_bytes",0)
+        return (all(type(n) is int and n in (0,size) for n in (write,read,verify))
+                and write == max(read,verify) == size)
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False

@@ -1,0 +1,43 @@
+#!/usr/bin/python3
+"""Bring up the mainline RK3576 DFI byte counters. No change to DDR operating points."""
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import sys
+import subprocess
+import tempfile
+
+if not __debug__:raise SystemExit("Run without -O")
+directory=Path(__file__).resolve().parents[1]/"build/rk3576-dfi"
+def digest(file):
+    return hashlib.sha256(file.read_bytes()).hexdigest()
+if sys.argv[1:]==["bsp"]:
+    patch=directory/"bsp.patch"
+    assert digest(patch)=="1913fd64e930418ae561ff651ab97bd697a75df910624a87dbadaa2a5e506129"
+    inputs={Path("drivers/devfreq/event/rockchip-dfi.c"):
+            ["1158cabc7a318432604a5dbad25b5a106ba60cbd065dc6403f5414f339710751",
+             "72e97a418d6985bfcffe925a506126605749b6a2c6d7205efa200184f9f40336"]}
+else:
+    assert sys.argv[1:] in ([],["lts"])
+    patch=directory/"dfi.patch"
+    index=directory/"sources.json"
+    assert digest(patch)=="143600f1d6009365fc2379547679f30b65f4c7ba5a1ac7fd774ad3c9eb2165a2"
+    assert digest(index)=="1ff7720d4271cd83296cdbe05a73675717b98497c4cb4b1bc290005e5334e9c5"
+    inputs={Path(k):v for k,v in json.loads(index.read_bytes()).items()}
+assert all(not f.is_symlink() and f.is_file() for f in inputs)
+if not all(digest(f)==v[1] for f,v in inputs.items()):
+    assert all(digest(f)==v[0] for f,v in inputs.items()), "Unrecognized DFI inputs"
+    with tempfile.TemporaryDirectory() as staged:
+        root=Path(staged)
+        for f in inputs:
+            (root/f).parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(f,root/f)
+        subprocess.run(["git","apply",patch],cwd=root,check=True)
+        assert all(digest(root/f)==v[1] for f,v in inputs.items())
+        for f in inputs:
+            shutil.copyfile(root/f,f)
+for f,(_,after) in inputs.items():
+    assert digest(f)==after
+    print(after,f)
+print("PASS RK3576 DFI sources, two channels and clock providers")

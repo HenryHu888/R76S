@@ -1,0 +1,146 @@
+#!/usr/bin/python3
+"""Sample both RK3576 memory channels using the Linux rockchip_ddr PMU. No tuning."""
+import argparse
+import contextlib
+import ctypes
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import sys
+import time
+
+PMU=Path("/sys/bus/event_source/devices/rockchip_ddr")
+NAMES=("cycles","read-bytes","write-bytes","read-bytes0","write-bytes0","read-bytes1","write-bytes1")
+# Linux AArch64 uapi. No per-process counters or guest state are read.
+PERF_EVENT_OPEN=241
+FORMAT=1|2|8  # total_time_enabled, total_time_running, group
+ENABLE,DISABLE,GROUP=0x2400,0x2401,1
+GROUP_SIZE=8*(3+len(NAMES))
+MIB=1048576
+
+def require(test,message):
+    if not test:raise ValueError(message)
+
+def selected(path=PMU):
+    idx=int((path/"type").read_text())
+    require(5<idx<2**31,"unexpected PMU type")
+    cpu=int((path/"cpumask").read_text())
+    require(0<=cpu<8,"invalid DDR PMU CPU")
+    for i,name in enumerate(NAMES):
+        line=(path/"events"/name).read_text().strip()
+        m=re.fullmatch(r"event=(0x[0-9A-Fa-f]+|[0-9]+)",line)
+        require(m and int(m[1],0)==i,"wrong event encoding for "+name)
+    return idx,cpu
+
+def attribute(idx,event):
+    return struct.pack("<II5Q16x",idx,64,event,0,0,FORMAT,5 if event==0 else 0)
+
+def counter(idx,cpu,event,group):
+    attr=ctypes.create_string_buffer(attribute(idx,event),64)
+    syscall=ctypes.CDLL(None,use_errno=True).syscall
+    syscall.restype=ctypes.c_long
+    fd=syscall(PERF_EVENT_OPEN,ctypes.byref(attr),-1,cpu,group,8)
+    if fd<0:
+        err=ctypes.get_errno()
+        raise OSError(err,"rockchip_ddr/"+NAMES[event]+"/ "+os.strerror(err)+". Run as root on the host.")
+    return fd
+
+def read(fd):
+    data=os.read(fd,GROUP_SIZE)
+    require(len(data)==GROUP_SIZE,"short PMU group read")
+    n,*values=struct.unpack("<10Q",data)
+    require(n==len(NAMES),"unexpected event count")
+    return values
+
+def summarize(before,after,elapsed_ns):
+    require(len(before)==len(after)==len(NAMES)+2,"invalid counter set")
+    values=[v-u for u,v in zip(before,after)]
+    require(min(values)>=0,"counter moved backwards")
+    enabled,running,cycles,read_total,write_total,r0,w0,r1,w1=values
+    require(elapsed_ns>0 and enabled>=running>0 and running*100>=enabled*99,
+            "inactive or multiplexed PMU")
+    require(elapsed_ns*95<=running*100<=elapsed_ns*105,"sampling was interrupted")
+    require(cycles>0,"no DDRMON ticks")
+    # Independent kernel events are read consecutively, not atomically latched.
+    for aggregate,channels in ((read_total,r0+r1),(write_total,w0+w1)):
+        require(abs(aggregate-channels)<=max(8*MIB,aggregate//50),"channel and aggregate deltas disagree")
+    bps=(r0+w0+r1+w1)*1_000_000_000/running
+    require(bps<=32*1024*MIB,"implausible bandwidth or counter wrap")
+    def item(r,w):
+        return {"read_bytes":r,"write_bytes":w,
+                "read_MiB_s":round(r*1e9/MIB/running,3),
+                "write_MiB_s":round(w*1e9/MIB/running,3),
+                "sum_MiB_s":round((r+w)*1e9/MIB/running,3)}
+    return dict(elapsed_ns=elapsed_ns,enabled_ns=enabled,running_ns=running,driver_cycles=cycles,
+                channel0=item(r0,w0),channel1=item(r1,w1),combined=item(r0+r1,w0+w1),
+                aggregate_read_bytes=read_total,aggregate_write_bytes=write_total)
+
+@contextlib.contextmanager
+def measurement_group(idx,cpu):
+    with contextlib.ExitStack() as stack:
+        fd=-1
+        for i in range(len(NAMES)):
+            current=counter(idx,cpu,i,fd)
+            stack.callback(os.close,current)
+            if i==0:fd=current
+        fcntl.ioctl(fd,ENABLE,GROUP)
+        stack.callback(fcntl.ioctl,fd,DISABLE,GROUP)
+        yield fd
+
+def sample(idx,cpu,seconds,interval):
+    with measurement_group(idx,cpu) as fd:
+        start=time.monotonic_ns()
+        end=start+seconds*10**9
+        initial=before=read(fd)
+        then=start
+        frames=[]
+        while then<end:
+            target=min(end,then+interval*10**6)
+            if end-target<interval*500000:target=end
+            time.sleep(max(0,(target-time.monotonic_ns())/1e9))
+            after=read(fd)
+            now=time.monotonic_ns()
+            frames.append(summarize(before,after,now-then))
+            before,then=after,now
+        total=summarize(initial,after,now-start)
+    return frames,total
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--seconds",type=int,default=3,help="whole sampling seconds, 1 to 3600")
+    p.add_argument("--interval-ms",type=int,default=1000,help="sample interval, 250 to 2000 ms")
+    p.add_argument("--require-both",action="store_true",help="require traffic on both channels")
+    p.add_argument("--json",action="store_true")
+    args=p.parse_args()
+    require(1<=args.seconds<=3600 and 250<=args.interval_ms<=2000,"invalid sampling duration")
+    require(os.uname().machine=="aarch64","requires Linux AArch64")
+    ids=set(Path("/sys/firmware/devicetree/base/compatible").read_bytes().split(b"\0"))
+    require(b"rockchip,rk3576" in ids and ids & {b"friendlyarm,nanopi-r76s",b"friendlyelec,nanopi-r76s"},
+            "requires an R76S host")
+    require(PMU.is_dir(),"rockchip_ddr not registered, check the kernel log for DFI and clocks")
+    idx,cpu=selected()
+    frames,avg=sample(idx,cpu,args.seconds,args.interval_ms)
+    require(selected()==(idx,cpu),"DDR PMU moved to another CPU during test")
+    channels=sum(bool(avg[ch]["read_bytes"]+avg[ch]["write_bytes"]) for ch in ("channel0","channel1"))
+    ok=channels>0 and (not args.require_both or channels==2)
+    if args.json:
+        print(json.dumps(dict(schema=1,source="rockchip_ddr",kernel=os.uname().release,pmu_cpu=cpu,
+                              active_channels=channels,requirements_met=ok,samples=frames,average=avg,
+                              scope="whole SoC memory traffic, driver cycles are not measured DRAM frequency")))
+    else:
+        print("全板 DDR 流量，单位 MiB/s。含宿主、来宾和设备流量。")
+        print("  区间     通道0读    通道0写    通道1读    通道1写    双通道合计")
+        for label,row in [(str(i+1),x) for i,x in enumerate(frames)]+[("平均",avg)]:
+            values=[row[ch][x+"_MiB_s"] for ch in ("channel0","channel1") for x in ("read","write")]
+            print(f"{label:>5s} "+" ".join(f"{v:10.2f}" for v in [*values,row["combined"]["sum_MiB_s"]]))
+        print("观察到流量的通道数",channels)
+    return 0 if ok else 1
+
+if __name__=="__main__":
+    try:
+        sys.exit(main())
+    except (ValueError,OSError) as exc:
+        sys.exit("r76s-ddr: "+str(exc))

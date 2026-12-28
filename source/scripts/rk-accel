@@ -1,0 +1,21 @@
+#!/bin/bash
+# Integrate the RK3576 V4 engine with the stock kernel crypto API. Keep the
+# 6.12-only PKA signature interface and private /dev/crypto ABI on the BSP.
+set -euo pipefail
+dest=/build/src/rk-accel
+mkdir -p "$dest"
+cd "$dest"
+cp /build/src/linux-bsp/drivers/crypto/rockchip/rkcrypto/*.{c,h} .
+sed -i -e '/#include "..\/cryptodev_linux\/rk_cryptodev.h"/d' \
+    -e '/^\s*rk_cryptodev_.*dev(/d' \
+    -e 's/del_timer_sync(/timer_delete_sync(/g' -e 's/del_timer(/timer_delete(/g' \
+    -e 's/from_timer(/timer_container_of(/g' rk_crypto_core.c
+sed -i '/^\s*\&rk_.*asym_/d' rk_crypto_v3.c
+sed -i '/^#define MD5_BLOCK_SIZE/i#ifndef MD5_BLOCK_SIZE' rk_crypto_core.h
+sed -i '/^#define MD5_BLOCK_SIZE/a#endif' rk_crypto_core.h
+patch --batch --fuzz=0 -p1 </repo/build/rk3576-accel/optional-pka-resource.patch
+cat >Makefile <<'EOF'
+obj-m := rk3576_crypto.o
+rk3576_crypto-y := rk_crypto_core.o rk_crypto_utils.o rk_crypto_ahash_utils.o rk_crypto_skcipher_utils.o procfs.o rk_crypto_v3.o rk_crypto_v3_ahash.o rk_crypto_v3_skcipher.o
+ccflags-y += -DCONFIG_CRYPTO_DEV_ROCKCHIP_V3=1
+EOF

@@ -1,0 +1,28 @@
+#!/bin/bash
+# Install the upstream V4L2 request API client and generate original video samples.
+set -euo pipefail
+edition=$1
+/repo/scripts/in-root "$edition" /bin/bash -se <<'MEDIA'
+apt-get update -o APT::Update::Error-Mode=any
+apt-get -y --no-install-recommends install gstreamer1.0-tools gstreamer1.0-plugins-base \
+  gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+apt-get clean
+apt-get check
+gst-inspect-1.0 v4l2codecs
+out=/usr/share/r76s/samples
+mkdir -p "$out"
+cd "$out"
+src=(-loglevel error -nostdin -y -f lavfi -i testsrc2=size=640x360:rate=24 -frames:v 12 -pix_fmt yuv420p -threads 2)
+ffmpeg "${src[@]}" -c:v libx264 -preset fast -g 12 sample.h264
+ffmpeg "${src[@]}" -c:v libx265 -preset ultrafast -x265-params log-level=error:pools=none:frame-threads=1 sample.hevc
+ffmpeg "${src[@]}" -c:v libaom-av1 -cpu-used 8 -row-mt 1 -crf 38 av1.ivf
+ffmpeg "${src[@]}" -c:v libvpx-vp9 -speed 6 -deadline realtime -crf 33 vp9.ivf
+for f in sample.h264 sample.hevc av1.ivf vp9.ivf; do
+    result=$(ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=width,height,nb_read_frames -of csv=p=0 "$f")
+    echo "$f $result"
+    [[ $result == 640,360,12 ]]
+done
+gst-launch-1.0 -q filesrc location=sample.h264 ! h264parse ! fakesink
+gst-launch-1.0 -q filesrc location=sample.hevc ! h265parse ! fakesink
+rm -rf /root/.cache/gstreamer-1.0
+MEDIA

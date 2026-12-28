@@ -1,0 +1,64 @@
+#!/usr/bin/python3
+"""Add one shared crash-log region to final R76S firmware DTBs, never to live RAM."""
+from pathlib import Path
+import os
+import subprocess as sp
+import sys
+
+BASE='/reserved-memory'
+NAME='ramoops@70000000'
+LEGACY='ramoops@40110000'
+ADDR=0x70000000
+SIZE=0x100000
+def need(ok,why):
+    if not ok:raise ValueError(why)
+def get(f,path,name,kind='s'):
+    return sp.check_output(['fdtget','-t',kind,f,path,name],text=True).strip()
+def tree(f,lab=False):
+    f=Path(f)
+    need(f.suffix=='.dtb' and f.is_file() and not f.is_symlink(),'regular DTB only')
+    if lab:
+        need(get(f,'/','compatible')=='linux,dummy-virt','only a virt lab tree')
+    else:
+        ids=get(f,'/','compatible').split()
+        need('rockchip,rk3576' in ids and {'friendlyarm,nanopi-r76s','friendlyelec,nanopi-r76s'}.intersection(ids),'wrong board')
+    def nodes(p):
+        return sp.check_output(['fdtget','-l',f,p],text=True).split()
+    def words(p,key,*words):
+        sp.run(['fdtput','-t','x',f,p,key,*[format(x,'x') for x in words]],check=True)
+    def string(p,key,val):
+        sp.run(['fdtput','-t','s',f,p,key,val],check=True)
+    if 'reserved-memory' not in nodes('/'):
+        sp.run(['fdtput','-c',f,BASE],check=True)
+        words(BASE,'#address-cells',2)
+        words(BASE,'#size-cells',2)
+        words(BASE,'ranges')
+    need(get(f,BASE,'#address-cells','x')==get(f,BASE,'#size-cells','x')=='2','bad reserved-memory cells')
+    need(not get(f,BASE,'ranges','x'),'translated memory')
+    children=nodes(BASE)
+    for child in children:
+        target=BASE+'/'+child
+        if child==LEGACY:
+            need(get(f,target,'reg','x')=='0 40110000 0 e0000' and get(f,target,'compatible')=='ramoops','unexpected BSP pstore')
+            # BSP lookups may have phandles. Keep the node but do not bind two backends.
+            string(target,'status','disabled')
+        elif child==NAME:
+            need(get(f,target,'reg','x')=='0 70000000 0 100000' and get(f,target,'compatible')=='ramoops','log address occupied')
+        else:
+            need(child in ('drm-logo@0','drm-cubic-lut@0') and get(f,target,'reg','x')=='0 0 0 0','unexpected reservation '+target)
+    p=BASE+'/'+NAME
+    if NAME not in children:
+        sp.run(['fdtput','-c',f,p],check=True)
+    string(p,'compatible','ramoops')
+    words(p,'reg',0,ADDR,0,SIZE)
+    words(p,'record-size',128*1024)
+    words(p,'console-size',512*1024)
+    words(p,'max-reason',2)
+    need(get(f,p,'reg','x')=='0 70000000 0 100000','reg mismatch')
+    need(get(f,p,'record-size','x')=='20000' and get(f,p,'console-size','x')=='80000','bad log sizing')
+    return f
+
+if __name__=='__main__':
+    need(len(sys.argv)>1,'provide the staged DTBs')
+    for arg in sys.argv[1:]:
+        print('R76S ramoops',tree(arg).name)

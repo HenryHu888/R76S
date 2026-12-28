@@ -1,0 +1,195 @@
+--- a/boot/Kconfig
++++ b/boot/Kconfig
+@@ -636,6 +636,15 @@
+ 	    https://uapi-group.org/specifications/specs/boot_loader_specification/
+ 
+ 	  This provides a way to try out standard boot on an existing boot flow.
++
++config R76S_BOOT_ONCE
++	bool "NanoPi R76S one-shot extlinux trial"
++	depends on ROCKCHIP_RK3576 && MMC && CLK && !WDT
++	depends on BOOTMETH_EXTLINUX && EFI_PARTITION && FAT_WRITE
++	help
++	  Only R76S eMMC/SD with a release ID, stock default and a valid
++	  request can select a trial. Arm WDT0 at the Linux handoff.
++	  Leave older media and all other boot flows alone.
+ 
+ config BOOTMETH_EXTLINUX_PXE
+ 	bool "Bootdev support for extlinux boot over network"
+--- a/boot/Makefile
++++ b/boot/Makefile
+@@ -12,6 +12,7 @@
+ obj-$(CONFIG_SUPPORT_EXTENSION_SCAN) += extension-uclass.o
+ 
+ obj-$(CONFIG_PXE_UTILS) += pxe_utils.o
++obj-$(CONFIG_R76S_BOOT_ONCE) += r76s_once.o
+ 
+ endif
+ 
+--- a/boot/bootmeth_extlinux.c
++++ b/boot/bootmeth_extlinux.c
+@@ -193,6 +193,9 @@
+ 	if (ret)
+ 		return log_msg_ret("ctx", -EINVAL);
+ 
++#if CONFIG_IS_ENABLED(R76S_BOOT_ONCE)
++	ctx.r76s_bflow = bflow;
++#endif
+ 	ret = pxe_process(&ctx, addr, false);
+ 	if (ret)
+ 		return log_msg_ret("bread", -EINVAL);
+--- a/include/pxe_utils.h
++++ b/include/pxe_utils.h
+@@ -131,6 +131,11 @@
+ 	ulong pxe_file_size;
+ 	bool use_ipv6;
+ 	bool use_fallback;
++#if CONFIG_IS_ENABLED(R76S_BOOT_ONCE)
++	struct bootflow *r76s_bflow;
++	struct pxe_label *r76s_stock;
++	struct pxe_label *r76s_trial;
++#endif
+ };
+ 
+ /**
+--- a/boot/pxe_utils.c
++++ b/boot/pxe_utils.c
+@@ -33,6 +33,9 @@
+ #include "cli.h"
+ 
+ #include "pxe_utils.h"
++#if CONFIG_IS_ENABLED(R76S_BOOT_ONCE)
++#include <r76s_once.h>
++#endif
+ 
+ #define MAX_TFTP_PATH_LEN 512
+ 
+@@ -653,7 +656,19 @@
+ 
+ 		cli_simple_process_macros(bootargs, finalbootargs,
+ 					  sizeof(finalbootargs));
+-		env_set("bootargs", finalbootargs);
++#if CONFIG_IS_ENABLED(R76S_BOOT_ONCE)
++		if (ctx->r76s_trial == label &&
++		    (strlcat(finalbootargs, " r76s.trial=", sizeof(finalbootargs)) >=
++			     sizeof(finalbootargs) ||
++		     strlcat(finalbootargs, label->name, sizeof(finalbootargs)) >=
++			     sizeof(finalbootargs)))
++			goto cleanup;
++		if (ctx->r76s_trial == label) {
++			if (env_set("bootargs", finalbootargs))
++				goto cleanup;
++		} else
++#endif
++			env_set("bootargs", finalbootargs);
+ 		printf("append: %s\n", finalbootargs);
+ 	}
+ 
+@@ -819,6 +834,13 @@
+ 		bootm_argc = 4;
+ 	}
+ 
++#if CONFIG_IS_ENABLED(R76S_BOOT_ONCE)
++	if (ctx->r76s_trial == label && r76s_once_arm(label, bootm_argv[3])) {
++		printf("R76S once: watchdog handoff rejected, keeping stock\n");
++		unmap_sysmem(buf);
++		goto cleanup;
++	}
++#endif
+ 	/* Try bootm for legacy and FIT format image */
+ 	if (genimg_get_format(buf) != IMAGE_FORMAT_INVALID &&
+ 	    IS_ENABLED(CONFIG_CMD_BOOTM)) {
+@@ -1655,9 +1677,24 @@
+ 		}
+ 	}
+ 
++#if CONFIG_IS_ENABLED(R76S_BOOT_ONCE)
++	if (!r76s_once_prepare(ctx, cfg)) {
++		if (ctx->r76s_stock)
++			label_boot(ctx, ctx->r76s_stock);
++		return;
++	}
++#endif
+ 	m = pxe_menu_to_menu(cfg);
+-	if (!m)
++	if (!m) {
++#if CONFIG_IS_ENABLED(R76S_BOOT_ONCE)
++		if (ctx->r76s_trial) {
++			env_set("pxe_label_override", NULL);
++			ctx->r76s_trial = NULL;
++			label_boot(ctx, ctx->r76s_stock);
++		}
++#endif
+ 		return;
++	}
+ 
+ 	err = menu_get_choice(m, &choice);
+ 	menu_destroy(m);
+@@ -1673,6 +1710,25 @@
+ 	 * we give up.
+ 	 */
+ 
++#if CONFIG_IS_ENABLED(R76S_BOOT_ONCE)
++	/* Scope the override to this menu. A failed trial may only try stock. */
++	if (ctx->r76s_stock) {
++		if (ctx->r76s_trial)
++			env_set("pxe_label_override", NULL);
++		if (err == 1) {
++			if (choice != ctx->r76s_trial)
++				ctx->r76s_trial = NULL;
++			if (!label_boot(ctx, choice) ||
++			    (choice == ctx->r76s_stock && !ctx->r76s_trial))
++				return;
++		} else if (err != -ENOENT) {
++			return;
++		}
++		ctx->r76s_trial = NULL;
++		label_boot(ctx, ctx->r76s_stock);
++		return;
++	}
++#endif
+ 	if (err == 1) {
+ 		err = label_boot(ctx, choice);
+ 		if (!err)
+--- a/fs/fat/fat.c
++++ b/fs/fat/fat.c
+@@ -1571,6 +1571,10 @@
+ {
+ }
+ 
++#if CONFIG_IS_ENABLED(R76S_BOOT_ONCE)
++#include "r76s_marker.inc"
++#endif
++
+ int fat_uuid(char *uuid_str)
+ {
+ 	boot_sector bs;
+--- a/drivers/mmc/mmc.c
++++ b/drivers/mmc/mmc.c
+@@ -932,6 +932,26 @@
+ 	return __mmc_switch(mmc, set, index, value, true);
+ }
+ 
++#if CONFIG_IS_ENABLED(R76S_BOOT_ONCE)
++#include <r76s_once.h>
++/* CMD6 FLUSH_CACHE only if EXT_CSD CACHE_CTRL is active. */
++int r76s_mmc_flush(struct mmc *mmc)
++{
++	ALLOC_CACHE_ALIGN_BUFFER(u8, ext, MMC_MAX_BLOCK_LEN);
++
++	if (!mmc)
++		return -ENODEV;
++	/* mmc_write_blocks() already waits for DAT0. No SD cache is enabled. */
++	if (IS_SD(mmc))
++		return mmc_poll_for_busy(mmc, 1000);
++	if (mmc_send_ext_csd(mmc, ext))
++		return -EIO;
++	if (!(ext[33] & 1))
++		return 0;
++	return mmc_switch(mmc, EXT_CSD_CMD_SET_NORMAL, 32, 1);
++}
++#endif
++
+ int mmc_boot_wp(struct mmc *mmc)
+ {
+ 	return mmc_switch(mmc, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_BOOT_WP, 1);

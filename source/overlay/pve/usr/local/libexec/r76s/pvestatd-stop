@@ -1,0 +1,65 @@
+#!/usr/bin/python3
+"""Stop just the PVE status daemon, allowing its forked status queries to finish."""
+import os
+from pathlib import Path
+import select
+import signal
+import sys
+import time
+
+GROUP="/system.slice/pvestatd.service"
+
+def member(pid):
+    return ("0::"+GROUP) in Path(f"/proc/{pid}/cgroup").read_text().splitlines()
+
+def running_others(pid):
+    tasks=Path("/sys/fs/cgroup"+GROUP+"/cgroup.procs").read_text().split()
+    return any(int(t) not in (os.getpid(),pid) for t in tasks)
+
+def stop(pid):
+    if pid<=1 or not os.environ.get("INVOCATION_ID"):
+        raise RuntimeError("expected pvestatd.service ExecStop")
+    try:
+        fd=os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        poll=select.poll()
+        poll.register(fd,select.POLLIN)
+        if poll.poll(0):
+            return
+        if not member(pid):
+            raise RuntimeError("MAINPID outside pvestatd.service")
+        # The temporary TERM handler in PVE::Tools::run_fork_with_timeout
+        # forwards TERM to the query, losing the daemon shutdown request.
+        # Wait first so normal queries still return data and are reaped.
+        end=time.monotonic()+45
+        while running_others(pid) and time.monotonic()<end:
+            if poll.poll(50):
+                return
+        if poll.poll(0):
+            return
+        caught=next(int(line.split()[1],16) for line in
+                    Path(f"/proc/{pid}/status").read_text().splitlines() if line.startswith("SigCgt:"))
+        # PVE::Daemon handles QUIT and TERM with the same cleanup path.
+        # Never send the default core-producing QUIT to a future version
+        # without that handler, or to a worker or an unrelated unit.
+        sig=signal.SIGQUIT if caught & (1 << (signal.SIGQUIT-1)) else signal.SIGTERM
+        if not member(pid):
+            raise RuntimeError("MAINPID changed cgroup")
+        signal.pidfd_send_signal(fd,sig)
+        print("pvestatd main process requested to close via",sig.name,flush=True)
+        poll.poll()
+        # systemd enforces TimeoutStopSec, including this final wait.
+        while running_others(pid):
+            time.sleep(0.05)
+    except (FileNotFoundError,ProcessLookupError):
+        if not poll.poll(50):
+            raise
+    finally:
+        os.close(fd)
+
+if __name__=="__main__":
+    # systemd can omit MAINPID if the daemon exited before the stop job.
+    if len(sys.argv)>1:
+        stop(int(sys.argv[1]))

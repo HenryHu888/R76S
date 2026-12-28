@@ -1,0 +1,93 @@
+#!/usr/bin/python3
+"""Prepare the built-in BSP RKNPU driver and R76S board in a temporary tree.
+
+Run in the BSP kernel source after CCI preparation. This includes the
+existing bsp-pins verification. The generic RK3576 dtsi stays unchanged
+because the Cooluc device-tree generator reads the original BSP nodes.
+"""
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+PATCH_SHA = "629630f16585eed0068533ce6dd73a188bbc4fac208a61d521b14ddcd02bc705"
+INDEX_SHA = "7ebdfa586bd96dd906244bf3499a21ec6192e85f776053bdd91d3c51f28b6ea6"
+repo = Path(__file__).resolve().parents[1]
+folder = repo/"build/rk3576-npu"
+patch = folder/"bsp.patch"
+index = folder/"bsp-sources.json"
+board = Path("arch/arm64/boot/dts/rockchip/rk3576-nanopi-r76s.dts")
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def patch_file(root, path, reverse=False, source=patch):
+    options = ["--reverse"] if reverse else []
+    subprocess.run(["git", "apply", "--whitespace=error", *options, "--include=" + str(path), source],
+                   cwd=root, check=True)
+
+
+if sha(patch) != PATCH_SHA or sha(index) != INDEX_SHA:
+    raise SystemExit("Unexpected BSP NPU patch or manifest")
+manifest = json.loads(index.read_bytes())
+files = {Path(name): pair for name, pair in manifest["files"].items()}
+# Keep the original PM patch and v1/v2 migrations pinned. The queue
+# changes also apply to already prepared v3 caches and untouched headers.
+queue_patch = folder/"bsp-queue.patch"
+if sha(queue_patch) != manifest["queue"]["sha256"]:
+    raise SystemExit("Unexpected BSP queue patch")
+queue = {Path(name): pair for name, pair in manifest["queue"]["files"].items()}
+for path, (old, new) in queue.items():
+    if files.setdefault(path, [old, old])[1] != old:
+        raise SystemExit("Inconsistent queue input " + str(path))
+suspend_patch = folder/"bsp-suspend.patch"
+if sha(suspend_patch) != manifest["suspend"]["sha256"]:
+    raise SystemExit("Unexpected BSP domain suspend patch")
+suspend = {Path(name): pair for name, pair in manifest["suspend"]["files"].items()}
+for path, (old, new) in suspend.items():
+    if (files | queue)[path][1] != old:
+        raise SystemExit("Inconsistent domain suspend input " + str(path))
+upgrades = {}
+for name, version in manifest["upgrades"].items():
+    file = folder/name
+    if sha(file) != version["sha256"]:
+        raise SystemExit("Unexpected BSP upgrade " + name)
+    for path, old in version["from"].items():
+        upgrades[Path(path), old] = file
+with tempfile.TemporaryDirectory(prefix="r76s-bsp-npu-") as tmp:
+    root = Path(tmp)
+    for path, (before, after) in files.items():
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise SystemExit("Unrecognized BSP NPU source type " + str(path))
+        target = root/path
+        target.parent.mkdir(exist_ok=True, parents=True)
+        if path.exists():
+            target.write_bytes(path.read_bytes())
+        if path == board:
+            # Replay the existing board check even on a warm build.
+            if sha(target) == after:
+                patch_file(root, path, reverse=True)
+            subprocess.run(["/repo/scripts/bsp-pins"], cwd=root, check=True)
+        previous = sha(target)
+        if previous == before and before != after:
+            patch_file(root, path)
+        elif (path, previous) in upgrades:
+            patch_file(root, path, source=upgrades[path, previous])
+        if path in queue:
+            expected, after = queue[path]
+            if sha(target) == expected:
+                patch_file(root, path, source=queue_patch)
+        if path in suspend:
+            expected, after = suspend[path]
+            if sha(target) == expected:
+                patch_file(root, path, source=suspend_patch)
+        if sha(target) != after:
+            raise SystemExit("Unrecognized BSP NPU source " + str(path))
+    # Write only after every original input and generated output was checked.
+    for path, (_, after) in (files | queue | suspend).items():
+        if sha(path) != after:
+            path.write_bytes((root/path).read_bytes())
+print("PASS R76S BSP dual-domain MMU, PM and RKNN queue", PATCH_SHA, manifest["queue"]["sha256"])

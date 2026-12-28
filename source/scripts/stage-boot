@@ -1,0 +1,21 @@
+#!/bin/bash
+set -euo pipefail
+cd /build/images
+edition=$1
+[[ $edition == debian || $edition == pve ]]
+root=$PWD/$edition-root
+boot=$PWD/$edition-boot
+# make-image.sh generates final disk and partition IDs when the image is sealed.
+rootid=$(cat /proc/sys/kernel/random/uuid)
+printf '%s\n' "$rootid" >"$root/etc/r76s/root-partuuid"
+printf '%s\n' "$rootid" >"$edition.partuuid"
+rm -rf -- "$boot"
+mkdir -p "$boot/extlinux"
+/repo/scripts/boot-menu "$boot" "$rootid" "$edition"
+(cd "$boot"; LC_ALL=C sha256sum lts/Image bsp/Image lts/*.dtb bsp/*.dtb) >"$root/etc/r76s/boot.sha256"
+(
+    cd /build/stage/loader
+    for f in idbloader.img u-boot.itb;do
+        printf '%s\t%s\t%s\n' "$f" "$(stat -c %s "$f")" "$(sha256sum "$f" |cut -d' ' -f1)"
+    done
+) >"$root/etc/r76s/loader.tsv"

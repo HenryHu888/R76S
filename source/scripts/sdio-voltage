@@ -1,0 +1,31 @@
+#!/usr/bin/python3
+"""Backport the two Linux MMC changes as one idempotent, hash-gated step."""
+from pathlib import Path
+from hashlib import sha256
+import subprocess,sys,tempfile
+pre,post = {
+    "lts": ("cfc4635e4ae8c5690535b3933a4fd5387d3fbe6256f575c8794b074248fbf8f6",
+            "d45ff043e8c7242605896be63379fa857060d59a544db4ff91145f930d568711"),
+    "bsp": ("23b66d609bfaea427c72e0d241e94a6f89c441fee77befe81c8e0e747eab57f9",
+            "7e073b40293e7d38441a80f3c9081839872f29abce69d2c312c4b6a29a4d4953"),
+}[sys.argv[1]]
+src=Path("drivers/mmc/core/sdio.c")
+patches={"01-uhs-retry.patch":"ce8318c3ac6dbe82ba7052a1f9deee5e2ae4f8dcd91698387cb9adea0153d900",
+         "02-fixed-vqmmc.patch":"0fe9081794527652ae00039d245ea4e64e8a00b06229c652dca7c13f1e574cea"}
+raw=src.read_bytes()
+data=raw
+for name,digest in patches.items():
+    patch=(Path("/repo/build/rk3576-sdio")/name).read_bytes()
+    if sha256(patch).hexdigest()!=digest:
+        raise SystemExit("Unexpected MMC patch: "+name)
+    if sha256(raw).hexdigest()==pre:
+        with tempfile.TemporaryDirectory() as td:
+            inp=Path(td)/"sdio.c"
+            inp.write_bytes(data)
+            data=subprocess.run(["patch","--quiet","-N","--batch","--fuzz=0","-o","-",inp],
+                                 cwd=td,input=patch,stdout=subprocess.PIPE,check=True).stdout
+if sha256(data).hexdigest()!=post:
+    raise SystemExit("Unexpected SDIO input or output, review upstream context")
+if data!=raw:
+    src.write_bytes(data)
+print(sys.argv[1],"SDIO Linux a3838c21 and 67a97316, short-circuit CMD11 only at 1.8 V, UHS fallback once")

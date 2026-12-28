@@ -1,0 +1,69 @@
+#!/usr/bin/python3
+"""Add a CCI-500 PMU to the R76S only. Keep the PCIe interrupt map intact."""
+from pathlib import Path
+import re
+import sys
+
+if len(sys.argv)!=2 or sys.argv[1] not in ("bsp","lts"):
+    raise SystemExit("usage: cci bsp|lts")
+# drivers/bus/arm-cci.c is built in. Both upstream drivers otherwise use
+# "arm_cci", so kmod considers the performance-counter module built in too.
+# Keep the bus driver untouched and give the loadable PMU a distinct name.
+mk=Path("drivers/perf/Makefile")
+old="obj-$(CONFIG_ARM_CCI_PMU) += arm-cci.o\n"
+new="obj-$(CONFIG_ARM_CCI_PMU) += arm-cci-pmu.o\narm-cci-pmu-y := arm-cci.o\n"
+s=mk.read_text()
+if s.count(old)+s.count(new)!=1:
+    raise SystemExit("ARM CCI PMU build rule changed")
+if old in s:
+    mk.write_text(s.replace(old,new))
+dt=Path("arch/arm64/boot/dts/rockchip")
+vendor=(Path("/build/src/linux-bsp")/dt/"rk3576.dtsi").read_text()
+match=re.search(r'\bcci: cci@27500000 \{(.+?)\n\t\};',vendor,re.S)
+if not match:
+    raise SystemExit("BSP CCI node missing")
+source=match[0]
+for item in ("arm,cci-500-pmu,r0", "pmu@10000", "<0x10000 0x80000>", "<0x0 0x27500000 0x0 0x100000>",
+             "<0x0 0x0 0x27500000 0x100000>", "interrupt-parent = <&gic>"):
+    if item not in source:
+        raise SystemExit("BSP CCI binding changed")
+if re.findall(r'<GIC_SPI (\d+) IRQ_TYPE_LEVEL_HIGH>',source)!=list(map(str,range(271,279))):
+    raise SystemExit("Recheck CCI PMU source interrupt numbers")
+# Rockchip RK3576 TRM v1.2 part 1, pp. 18, 22-23. In this table IDs 271-278
+# are absolute GIC interrupt IDs. irq-gic.c adds 32 to a DT SPI number.
+irq=",\n\t\t\t      ".join(f"<GIC_SPI {n-32} IRQ_TYPE_LEVEL_HIGH>" for n in range(271,279))
+note="\n/* R76S CCI-500 overflow INTIDs 271..278, SPI offsets 239..246. */\n"
+if sys.argv[1]=="bsp":
+    extra=note+"&cci {\n\tpmu@10000 {\n\t\tinterrupts = "+irq+";\n\t};\n};\n"
+    suffixes=[""]
+else:
+    if "cci@27500000" in (dt/"rk3576.dtsi").read_text():
+        raise SystemExit("Mainline already has CCI, recheck the binding")
+    extra=note+"""/ {
+    soc {
+        cci@27500000 {
+            compatible = "arm,cci-500";
+            reg = <0 0x27500000 0 0x100000>;
+            ranges = <0 0 0x27500000 0x100000>;
+            #address-cells = <1>;
+            #size-cells = <1>;
+
+            pmu@10000 {
+                compatible = "arm,cci-500-pmu,r0";
+                reg = <0x10000 0x80000>;
+                interrupt-parent = <&gic>;
+                interrupts = """+irq+""";
+            };
+        };
+    };
+};
+"""
+    suffixes=["","-open","-stock"]
+for suffix in suffixes:
+    path=dt/("rk3576-nanopi-r76s"+suffix+".dts")
+    src=path.read_text()
+    if note in src and src.count(extra)!=1:
+        raise SystemExit("Unexpected R76S CCI override in "+str(path))
+    if extra not in src:
+        path.write_text(src.rstrip()+"\n"+extra)
+    print("R76S CCI-500 SPI 239..246",path.name)

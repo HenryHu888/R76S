@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+marker=/var/lib/r76s/pve-initialized
+[[ ! -e $marker ]] || exit 0
+mountpoint -q /etc/pve
+install -d /var/lib/r76s /var/lib/vz/{images,template/iso,template/cache,dump,snippets}
+# No thin-pool is assumed on unknown-size eMMC. Avoid changing later user edits.
+if [[ ! -s /etc/pve/storage.cfg ]]; then
+    printf 'dir: local\n\tpath /var/lib/vz\n\tcontent iso,vztmpl,backup,images,rootdir,snippets\n\tshared 0\n' > /etc/pve/storage.cfg
+fi
+if [[ ! -s /etc/pve/datacenter.cfg ]]; then
+    printf 'language: zh_CN\n' > /etc/pve/datacenter.cfg
+fi
+pvecm updatecerts --silent
+touch "$marker"

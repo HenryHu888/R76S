@@ -1,0 +1,22 @@
+{
+  "Documentation/devicetree/bindings/devfreq/event/rockchip,dfi.yaml": [
+    "17af94d046116bc3397c87f7a33be5cb4ec9d56122c81271f99a6b2b29c51142",
+    "38ce3cb0b349306140d9eb58a142a7f133da72ac5ad73fb2d2315a46cec792fc"
+  ],
+  "arch/arm64/boot/dts/rockchip/rk3576.dtsi": [
+    "6d035d9a68237ea15fb7f6d4b34dd7850e68a6309faba8dbe2690f807dd05d2c",
+    "a62116064527fe87323a8bb3ae701d8c66f0c17431192bdb0a1e95dc4e7aecf8"
+  ],
+  "drivers/clk/rockchip/clk-rk3576.c": [
+    "96f7a0d1f8c47924f8bded6cae980ddc805ed55abeeb51da8eeb28a79b782df5",
+    "a39dbc1fb363bfca2ff0229455031dbdb88175e993038380fde9cf21333ef88e"
+  ],
+  "drivers/devfreq/event/rockchip-dfi.c": [
+    "aa5037f5158f986e12b54f518d89f04208b47cd84e322d22ec5fffc7bd7f9c95",
+    "de9925171628aa5abf238a1169d4acf664046cd9d599935f064f619addee126b"
+  ],
+  "include/dt-bindings/clock/rockchip,rk3576-cru.h": [
+    "0bc6ad783247b5471af5d7abdb8da9c24edfff3a88eb3d8351748e5697b9197d",
+    "cd91bc57b37145ca781b722ccf659285fec70edc13e9f4d8d2529cb98deedae1"
+  ]
+}

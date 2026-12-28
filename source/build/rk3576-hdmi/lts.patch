@@ -1,0 +1,626 @@
+Subject: [R76S] Align TMDS clock regeneration with drm_hdmi_acr_get_n_cts
+
+The 593.407 MHz fallback may exceed the 20-bit CTS range. Use
+standard N and, for the mainline driver, CTS values at common HDMI
+rates. Bound non-table N for 20-bit automatic CTS. Preserve FRL.
+Reference: drivers/gpu/drm/display/drm_hdmi_helper.c, Linux.
+
+Adapt the audio/PHY serialization fix by Frank Zhang
+<rmxpzlb@gmail.com> (115-drm-bridge-dw-hdmi-qp-serialize-audio-with-phy)
+to the combined 6.18 infoframe callbacks. Gate high-rate modes on sink
+support. Check SCDC and PHY setup. Keep the existing connector lock
+across CRTC reset and use the caller's modeset acquisition context.
+Drain delayed work and detach HPD IRQ before teardown. Preserve member
+offsets in drm_bridge_funcs and keep a plain detect callback.
+
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c b/drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c
+--- a/drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c
+@@ -8,10 +8,12 @@
+  * Author: Cristian Ciocaltea <cristian.ciocaltea@collabora.com>
+  */
+ #include <linux/completion.h>
++#include <linux/devm-helpers.h>
+ #include <linux/hdmi.h>
+ #include <linux/export.h>
+ #include <linux/i2c.h>
+ #include <linux/irq.h>
++#include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+@@ -24,7 +26,6 @@
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_bridge.h>
+-#include <drm/drm_bridge_helper.h>
+ #include <drm/drm_connector.h>
+ #include <drm/drm_edid.h>
+ #include <drm/drm_modes.h>
+@@ -47,9 +48,8 @@
+  * Values can be obtained from dw_hdmi_qp_compute_n() but that function is
+  * slow so we pre-compute values we expect to see.
+  *
+- * The values for TMDS 25175, 25200, 27000, 54000, 74250 and 148500 kHz are
+- * the recommended N values specified in the Audio chapter of the HDMI
+- * specification.
++ * The entries shared with common_tmds_cts_table follow the HDMI audio
++ * clock regeneration tables, including 1000/1001 and 4K modes.
+  */
+ static const struct dw_hdmi_audio_tmds_n {
+ 	unsigned long tmds;
+@@ -60,6 +60,7 @@
+ 	{ .tmds = 25175000,  .n_32k = 4576,  .n_44k1 = 7007,  .n_48k = 6864, },
+ 	{ .tmds = 25200000,  .n_32k = 4096,  .n_44k1 = 6272,  .n_48k = 6144, },
+ 	{ .tmds = 27000000,  .n_32k = 4096,  .n_44k1 = 6272,  .n_48k = 6144, },
++	{ .tmds = 27027000,  .n_32k = 4096,   .n_44k1 = 6272,   .n_48k = 6144, },
+ 	{ .tmds = 28320000,  .n_32k = 4096,  .n_44k1 = 5586,  .n_48k = 6144, },
+ 	{ .tmds = 30240000,  .n_32k = 4096,  .n_44k1 = 5642,  .n_48k = 6144, },
+ 	{ .tmds = 31500000,  .n_32k = 4096,  .n_44k1 = 5600,  .n_48k = 6144, },
+@@ -70,11 +71,13 @@
+ 	{ .tmds = 49500000,  .n_32k = 4096,  .n_44k1 = 5488,  .n_48k = 6144, },
+ 	{ .tmds = 50000000,  .n_32k = 4096,  .n_44k1 = 5292,  .n_48k = 6144, },
+ 	{ .tmds = 54000000,  .n_32k = 4096,  .n_44k1 = 6272,  .n_48k = 6144, },
++	{ .tmds = 54054000,  .n_32k = 4096,   .n_44k1 = 6272,   .n_48k = 6144, },
+ 	{ .tmds = 65000000,  .n_32k = 4096,  .n_44k1 = 7056,  .n_48k = 6144, },
+ 	{ .tmds = 68250000,  .n_32k = 4096,  .n_44k1 = 5376,  .n_48k = 6144, },
+ 	{ .tmds = 71000000,  .n_32k = 4096,  .n_44k1 = 7056,  .n_48k = 6144, },
+ 	{ .tmds = 72000000,  .n_32k = 4096,  .n_44k1 = 5635,  .n_48k = 6144, },
+ 	{ .tmds = 73250000,  .n_32k = 11648, .n_44k1 = 14112, .n_48k = 6144, },
++	{ .tmds = 74176000,  .n_32k = 11648,  .n_44k1 = 17836,  .n_48k = 11648, },
+ 	{ .tmds = 74250000,  .n_32k = 4096,  .n_44k1 = 6272,  .n_48k = 6144, },
+ 	{ .tmds = 75000000,  .n_32k = 4096,  .n_44k1 = 5880,  .n_48k = 6144, },
+ 	{ .tmds = 78750000,  .n_32k = 4096,  .n_44k1 = 5600,  .n_48k = 6144, },
+@@ -91,14 +94,15 @@
+ 	{ .tmds = 119000000, .n_32k = 4096,  .n_44k1 = 5544,  .n_48k = 6144, },
+ 	{ .tmds = 135000000, .n_32k = 4096,  .n_44k1 = 5488,  .n_48k = 6144, },
+ 	{ .tmds = 146250000, .n_32k = 11648, .n_44k1 = 6272,  .n_48k = 6144, },
++	{ .tmds = 148352000, .n_32k = 11648,  .n_44k1 = 8918,   .n_48k = 5824, },
+ 	{ .tmds = 148500000, .n_32k = 4096,  .n_44k1 = 6272,  .n_48k = 6144, },
+ 	{ .tmds = 154000000, .n_32k = 4096,  .n_44k1 = 5544,  .n_48k = 6144, },
+ 	{ .tmds = 162000000, .n_32k = 4096,  .n_44k1 = 5684,  .n_48k = 6144, },
++	{ .tmds = 296703000, .n_32k = 5824,   .n_44k1 = 4459,   .n_48k = 5824, },
++	{ .tmds = 297000000, .n_32k = 3072,   .n_44k1 = 4704,   .n_48k = 5120, },
++	{ .tmds = 593407000, .n_32k = 5824,   .n_44k1 = 8918,   .n_48k = 5824, },
++	{ .tmds = 594000000, .n_32k = 3072,   .n_44k1 = 9408,   .n_48k = 6144, },
+ 
+-	/* For 297 MHz+ HDMI spec have some other rule for setting N */
+-	{ .tmds = 297000000, .n_32k = 3073,  .n_44k1 = 4704,  .n_48k = 5120, },
+-	{ .tmds = 594000000, .n_32k = 3073,  .n_44k1 = 9408,  .n_48k = 10240,},
+-
+ 	/* End of table */
+ 	{ .tmds = 0,         .n_32k = 0,     .n_44k1 = 0,     .n_48k = 0,    },
+ };
+@@ -116,9 +120,17 @@
+ 	{ .tmds = 25175000,  .cts_32k = 28125,  .cts_44k1 = 31250,  .cts_48k = 28125,  },
+ 	{ .tmds = 25200000,  .cts_32k = 25200,  .cts_44k1 = 28000,  .cts_48k = 25200,  },
+ 	{ .tmds = 27000000,  .cts_32k = 27000,  .cts_44k1 = 30000,  .cts_48k = 27000,  },
++	{ .tmds = 27027000,  .cts_32k = 27027,  .cts_44k1 = 30030,  .cts_48k = 27027, },
+ 	{ .tmds = 54000000,  .cts_32k = 54000,  .cts_44k1 = 60000,  .cts_48k = 54000,  },
++	{ .tmds = 54054000,  .cts_32k = 54054,  .cts_44k1 = 60060,  .cts_48k = 54054, },
++	{ .tmds = 74176000,  .cts_32k = 210937, .cts_44k1 = 234375, .cts_48k = 140625, },
+ 	{ .tmds = 74250000,  .cts_32k = 74250,  .cts_44k1 = 82500,  .cts_48k = 74250,  },
++	{ .tmds = 148352000, .cts_32k = 421875, .cts_44k1 = 234375, .cts_48k = 140625, },
+ 	{ .tmds = 148500000, .cts_32k = 148500, .cts_44k1 = 165000, .cts_48k = 148500, },
++	{ .tmds = 296703000, .cts_32k = 421875, .cts_44k1 = 234375, .cts_48k = 281250, },
++	{ .tmds = 297000000, .cts_32k = 222750, .cts_44k1 = 247500, .cts_48k = 247500, },
++	{ .tmds = 593407000, .cts_32k = 843750, .cts_44k1 = 937500, .cts_48k = 562500, },
++	{ .tmds = 594000000, .cts_32k = 445500, .cts_44k1 = 990000, .cts_48k = 594000, },
+ 
+ 	/* End of table */
+ 	{ .tmds = 0,         .cts_32k = 0,      .cts_44k1 = 0,      .cts_48k = 0,      },
+@@ -154,7 +166,12 @@
+ 	struct regmap *regm;
+ 	int main_irq;
+ 
++	/* Serialize audio MMIO with publication and withdrawal of a live PHY.
++	 * Never call the DRM infoframe helpers with this mutex held.
++	 */
++	struct mutex audio_lock;
+ 	unsigned long tmds_char_rate;
++	bool phy_active;
+ };
+ 
+ static void dw_hdmi_qp_write(struct dw_hdmi_qp *hdmi, unsigned int val,
+@@ -208,6 +225,7 @@
+ 	const struct dw_hdmi_audio_tmds_n *tmds_n = NULL;
+ 	int i;
+ 
++	pixel_clk = DIV_ROUND_CLOSEST_ULL(pixel_clk, 1000) * 1000;
+ 	for (i = 0; common_tmds_n_table[i].tmds != 0; i++) {
+ 		if (pixel_clk == common_tmds_n_table[i].tmds) {
+ 			tmds_n = &common_tmds_n_table[i];
+@@ -254,6 +272,10 @@
+ 	u64 best_diff = U64_MAX;
+ 	int n;
+ 
++	/* Bound hardware-generated CTS = TMDS * N / (128 * fs) to 20 bits. */
++	if (pixel_clk > 300000000)
++		max_n = min_t(u64, max_n, div_u64(0xfffffULL * 128 * freq, pixel_clk));
++
+ 	/* If the ideal N could satisfy the audio math, then just take it */
+ 	if (dw_hdmi_qp_audio_math_diff(freq, ideal_n, pixel_clk) == 0)
+ 		return ideal_n;
+@@ -299,6 +321,7 @@
+ 	const struct dw_hdmi_audio_tmds_cts *tmds_cts = NULL;
+ 	int i;
+ 
++	pixel_clk = DIV_ROUND_CLOSEST_ULL(pixel_clk, 1000) * 1000;
+ 	for (i = 0; common_tmds_cts_table[i].tmds != 0; i++) {
+ 		if (pixel_clk == common_tmds_cts_table[i].tmds) {
+ 			tmds_cts = &common_tmds_cts_table[i];
+@@ -455,6 +478,7 @@
+ {
+ 	struct dw_hdmi_qp *hdmi = dw_hdmi_qp_from_bridge(bridge);
+ 
++	guard(mutex)(&hdmi->audio_lock);
+ 	if (!hdmi->tmds_char_rate)
+ 		return -EOPNOTSUPP;
+ 
+@@ -471,23 +495,24 @@
+ 	struct dw_hdmi_qp *hdmi = dw_hdmi_qp_from_bridge(bridge);
+ 	bool ref2stream = false;
+ 
+-	if (!hdmi->tmds_char_rate)
+-		return -EOPNOTSUPP;
++	scoped_guard(mutex, &hdmi->audio_lock) {
++		if (!hdmi->tmds_char_rate)
++			return -EOPNOTSUPP;
+ 
+-	if (fmt->bit_clk_provider | fmt->frame_clk_provider) {
+-		dev_err(hdmi->dev, "unsupported clock settings\n");
+-		return -EINVAL;
+-	}
++		if (fmt->bit_clk_provider || fmt->frame_clk_provider) {
++			dev_err(hdmi->dev, "unsupported clock settings\n");
++			return -EINVAL;
++		}
+ 
+-	if (fmt->bit_fmt == SNDRV_PCM_FORMAT_IEC958_SUBFRAME_LE)
+-		ref2stream = true;
++		if (fmt->bit_fmt == SNDRV_PCM_FORMAT_IEC958_SUBFRAME_LE)
++			ref2stream = true;
+ 
+-	dw_hdmi_qp_set_audio_interface(hdmi, fmt, hparms);
+-	dw_hdmi_qp_set_sample_rate(hdmi, hdmi->tmds_char_rate, hparms->sample_rate);
+-	dw_hdmi_qp_set_channel_status(hdmi, hparms->iec.status, ref2stream);
+-	drm_atomic_helper_connector_hdmi_update_audio_infoframe(connector, &hparms->cea);
++		dw_hdmi_qp_set_audio_interface(hdmi, fmt, hparms);
++		dw_hdmi_qp_set_sample_rate(hdmi, hdmi->tmds_char_rate, hparms->sample_rate);
++		dw_hdmi_qp_set_channel_status(hdmi, hparms->iec.status, ref2stream);
++	}
+ 
+-	return 0;
++	return drm_atomic_helper_connector_hdmi_update_audio_infoframe(connector, &hparms->cea);
+ }
+ 
+ static void dw_hdmi_qp_audio_disable_regs(struct dw_hdmi_qp *hdmi)
+@@ -516,6 +541,7 @@
+ 
+ 	drm_atomic_helper_connector_hdmi_clear_audio_infoframe(connector);
+ 
++	guard(mutex)(&hdmi->audio_lock);
+ 	if (hdmi->tmds_char_rate)
+ 		dw_hdmi_qp_audio_disable_regs(hdmi);
+ }
+@@ -871,21 +897,24 @@
+ 	struct dw_hdmi_qp *hdmi = container_of(to_delayed_work(work),
+ 					       struct dw_hdmi_qp,
+ 					       scramb_work);
+-	if (!drm_scdc_get_scrambling_status(hdmi->curr_conn) &&
++	if (READ_ONCE(hdmi->scramb_enabled) &&
++	    !drm_scdc_get_scrambling_status(hdmi->curr_conn) &&
+ 	    dw_hdmi_qp_set_scramb(hdmi))
+ 		schedule_delayed_work(&hdmi->scramb_work,
+ 				      msecs_to_jiffies(SCRAMB_POLL_DELAY_MS));
+ }
+ 
+-static void dw_hdmi_qp_enable_scramb(struct dw_hdmi_qp *hdmi)
++static int dw_hdmi_qp_enable_scramb(struct dw_hdmi_qp *hdmi)
+ {
+ 	u8 ver;
+ 	int ret;
+ 
+ 	if (!dw_hdmi_qp_supports_scrambling(&hdmi->curr_conn->display_info))
+-		return;
++		return -EOPNOTSUPP;
+ 
+ 	ret = drm_scdc_readb(hdmi->bridge.ddc, SCDC_SINK_VERSION, &ver);
++	if (!ret && !ver)
++		ret = -EOPNOTSUPP;
+ 	if (!ret)
+ 		ret = drm_scdc_writeb(hdmi->bridge.ddc, SCDC_SOURCE_VERSION,
+ 				      min_t(u8, ver, SCDC_MIN_SOURCE_VERSION));
+@@ -896,25 +925,27 @@
+ 		dev_warn(hdmi->dev, "Failed to enable scrambling: %d\n", ret);
+ 		drm_scdc_set_scrambling(hdmi->curr_conn, false);
+ 		drm_scdc_set_high_tmds_clock_ratio(hdmi->curr_conn, false);
+-		return;
++		return ret;
+ 	}
+ 
+ 	dw_hdmi_qp_write(hdmi, 1, SCRAMB_CONFIG0);
+ 
+-	hdmi->scramb_enabled = true;
++	WRITE_ONCE(hdmi->scramb_enabled, true);
+ 
+ 	/* Wait at least 1 ms before resuming TMDS transmission */
+ 	usleep_range(1000, 5000);
++
++	return 0;
+ }
+ 
+ static void dw_hdmi_qp_disable_scramb(struct dw_hdmi_qp *hdmi)
+ {
+-	if (!hdmi->scramb_enabled)
++	if (!READ_ONCE(hdmi->scramb_enabled))
+ 		return;
+ 
+ 	dev_dbg(hdmi->dev, "disable scrambling\n");
+ 
+-	hdmi->scramb_enabled = false;
++	WRITE_ONCE(hdmi->scramb_enabled, false);
+ 	cancel_delayed_work_sync(&hdmi->scramb_work);
+ 
+ 	dw_hdmi_qp_write(hdmi, 0, SCRAMB_CONFIG0);
+@@ -931,6 +962,7 @@
+ 	struct dw_hdmi_qp *hdmi = bridge->driver_private;
+ 	struct drm_connector_state *conn_state;
+ 	unsigned int op_mode;
++	int ret;
+ 
+ 	hdmi->curr_conn = drm_atomic_get_new_connector_for_encoder(state,
+ 								   bridge->encoder);
+@@ -945,20 +977,32 @@
+ 		dev_dbg(hdmi->dev, "%s mode=HDMI rate=%llu\n",
+ 			__func__, conn_state->hdmi.tmds_char_rate);
+ 		op_mode = 0;
+-		hdmi->tmds_char_rate = conn_state->hdmi.tmds_char_rate;
+-
+-		if (conn_state->hdmi.tmds_char_rate > HDMI14_MAX_TMDSCLK)
+-			dw_hdmi_qp_enable_scramb(hdmi);
++		if (conn_state->hdmi.tmds_char_rate > HDMI14_MAX_TMDSCLK &&
++		    dw_hdmi_qp_enable_scramb(hdmi)) {
++			dev_err(hdmi->dev, "No SCDC link for high TMDS rate\n");
++			return;
++		}
+ 	} else {
+ 		dev_dbg(hdmi->dev, "%s mode=DVI\n", __func__);
+ 		op_mode = OPMODE_DVI;
+ 	}
+ 
+-	hdmi->phy.ops->init(hdmi, hdmi->phy.data);
++	ret = hdmi->phy.ops->init(hdmi, hdmi->phy.data);
++	if (ret) {
++		dev_err(hdmi->dev, "PHY power on failed: %d\n", ret);
++		dw_hdmi_qp_disable_scramb(hdmi);
++		return;
++	}
++	hdmi->phy_active = true;
+ 
+ 	dw_hdmi_qp_mod(hdmi, HDCP2_BYPASS, HDCP2_BYPASS, HDCP2LOGIC_CONFIG0);
+ 	dw_hdmi_qp_mod(hdmi, op_mode, OPMODE_DVI, LINK_CONFIG0);
+ 
++	scoped_guard(mutex, &hdmi->audio_lock) {
++		if (!op_mode)
++			hdmi->tmds_char_rate = conn_state->hdmi.tmds_char_rate;
++	}
++
+ 	drm_atomic_helper_connector_hdmi_update_infoframes(hdmi->curr_conn, state);
+ }
+ 
+@@ -967,12 +1011,16 @@
+ {
+ 	struct dw_hdmi_qp *hdmi = bridge->driver_private;
+ 
+-	hdmi->tmds_char_rate = 0;
++	scoped_guard(mutex, &hdmi->audio_lock)
++		hdmi->tmds_char_rate = 0;
+ 
+ 	dw_hdmi_qp_disable_scramb(hdmi);
++	if (hdmi->phy_active) {
++		hdmi->phy.ops->disable(hdmi, hdmi->phy.data);
++		hdmi->phy_active = false;
++	}
+ 
+ 	hdmi->curr_conn = NULL;
+-	hdmi->phy.ops->disable(hdmi, hdmi->phy.data);
+ }
+ 
+ static int dw_hdmi_qp_reset_crtc(struct dw_hdmi_qp *hdmi,
+@@ -988,9 +1036,17 @@
+ 		return ret;
+ 	}
+ 
+-	if (!!(config & SCDC_SCRAMBLING_ENABLE) == hdmi->scramb_enabled)
++	if ((config & SCDC_SCRAMBLING_ENABLE) &&
++	    (config & SCDC_TMDS_BIT_CLOCK_RATIO_BY_40))
+ 		return 0;
+ 
++	/* detect_ctx already holds connection_mutex. On 6.18 do not call
++	 * drm_bridge_helper_reset_crtc(), which drops that lock internally.
++	 */
++	if (!connector->state || connector->state->best_encoder != hdmi->bridge.encoder ||
++	    !connector->state->crtc)
++		return 0;
++
+ 	drm_atomic_helper_connector_hdmi_hotplug(connector,
+ 						 connector_status_connected);
+ 	/*
+@@ -1002,13 +1058,21 @@
+ 	dev_dbg(hdmi->dev, "resetting crtc\n");
+ 
+ 	/* -EDEADLK goes back to the caller, which owns the backoff and retry. */
+-	ret = drm_bridge_helper_reset_crtc(&hdmi->bridge, ctx);
++	ret = drm_atomic_helper_reset_crtc(connector->state->crtc, ctx);
+ 	if (ret && ret != -EDEADLK)
+ 		dev_err(hdmi->dev, "Failed to reset crtc: %d\n", ret);
+ 
+ 	return ret;
+ }
+ 
++static enum drm_connector_status
++dw_hdmi_qp_bridge_read_hpd(struct drm_bridge *bridge, struct drm_connector *connector)
++{
++	struct dw_hdmi_qp *hdmi = bridge->driver_private;
++
++	return hdmi->phy.ops->read_hpd(hdmi, hdmi->phy.data);
++}
++
+ static int dw_hdmi_qp_bridge_detect(struct drm_bridge *bridge,
+ 				    struct drm_connector *connector,
+ 				    struct drm_modeset_acquire_ctx *ctx)
+@@ -1017,12 +1081,12 @@
+ 	enum drm_connector_status status;
+ 	int ret;
+ 
+-	status = hdmi->phy.ops->read_hpd(hdmi, hdmi->phy.data);
++	status = dw_hdmi_qp_bridge_read_hpd(bridge, connector);
+ 
+ 	dev_dbg(hdmi->dev, "%s status=%d scramb=%d\n", __func__,
+-		status, hdmi->scramb_enabled);
++		status, READ_ONCE(hdmi->scramb_enabled));
+ 
+-	if (status == connector_status_connected && hdmi->scramb_enabled) {
++	if (status == connector_status_connected && READ_ONCE(hdmi->scramb_enabled)) {
+ 		ret = dw_hdmi_qp_reset_crtc(hdmi, connector, ctx);
+ 		if (ret == -EDEADLK)
+ 			return ret;
+@@ -1060,7 +1124,7 @@
+ 	return MODE_OK;
+ }
+ 
+-static int dw_hdmi_qp_bridge_clear_infoframe(struct drm_bridge *bridge,
++static int dw_hdmi_qp_clear_infoframe_regs(struct drm_bridge *bridge,
+ 					     enum hdmi_infoframe_type type)
+ {
+ 	struct dw_hdmi_qp *hdmi = bridge->driver_private;
+@@ -1089,14 +1153,38 @@
+ 	return 0;
+ }
+ 
++static int dw_hdmi_qp_bridge_clear_infoframe(struct drm_bridge *bridge,
++					     enum hdmi_infoframe_type type)
++{
++	struct dw_hdmi_qp *hdmi = bridge->driver_private;
++
++	if (type != HDMI_INFOFRAME_TYPE_AUDIO)
++		return dw_hdmi_qp_clear_infoframe_regs(bridge, type);
++
++	guard(mutex)(&hdmi->audio_lock);
++	if (!hdmi->tmds_char_rate)
++		return 0;
++
++	return dw_hdmi_qp_clear_infoframe_regs(bridge, type);
++}
++
+ static int dw_hdmi_qp_bridge_write_infoframe(struct drm_bridge *bridge,
+ 					     enum hdmi_infoframe_type type,
+ 					     const u8 *buffer, size_t len)
+ {
+ 	struct dw_hdmi_qp *hdmi = bridge->driver_private;
+ 
+-	dw_hdmi_qp_bridge_clear_infoframe(bridge, type);
++	if (type == HDMI_INFOFRAME_TYPE_AUDIO) {
++		guard(mutex)(&hdmi->audio_lock);
++		if (!hdmi->tmds_char_rate)
++			return -EOPNOTSUPP;
+ 
++		dw_hdmi_qp_clear_infoframe_regs(bridge, type);
++		return dw_hdmi_qp_config_audio_infoframe(hdmi, buffer, len);
++	}
++
++	dw_hdmi_qp_clear_infoframe_regs(bridge, type);
++
+ 	switch (type) {
+ 	case HDMI_INFOFRAME_TYPE_AVI:
+ 		return dw_hdmi_qp_config_avi_infoframe(hdmi, buffer, len);
+@@ -1104,9 +1192,6 @@
+ 	case HDMI_INFOFRAME_TYPE_DRM:
+ 		return dw_hdmi_qp_config_drm_infoframe(hdmi, buffer, len);
+ 
+-	case HDMI_INFOFRAME_TYPE_AUDIO:
+-		return dw_hdmi_qp_config_audio_infoframe(hdmi, buffer, len);
+-
+ 	default:
+ 		dev_dbg(hdmi->dev, "Unsupported infoframe type %x\n", type);
+ 		return 0;
+@@ -1119,6 +1204,7 @@
+ 	.atomic_reset = drm_atomic_helper_bridge_reset,
+ 	.atomic_enable = dw_hdmi_qp_bridge_atomic_enable,
+ 	.atomic_disable = dw_hdmi_qp_bridge_atomic_disable,
++	.detect = dw_hdmi_qp_bridge_read_hpd,
+ 	.detect_ctx = dw_hdmi_qp_bridge_detect,
+ 	.edid_read = dw_hdmi_qp_bridge_edid_read,
+ 	.hdmi_tmds_char_rate_valid = dw_hdmi_qp_bridge_tmds_char_rate_valid,
+@@ -1199,7 +1285,7 @@
+ 	if (IS_ERR(hdmi))
+ 		return ERR_CAST(hdmi);
+ 
+-	INIT_DELAYED_WORK(&hdmi->scramb_work, dw_hdmi_qp_scramb_work);
++	mutex_init(&hdmi->audio_lock);
+ 
+ 	hdmi->dev = dev;
+ 
+@@ -1248,6 +1334,11 @@
+ 	if (ret)
+ 		return ERR_PTR(ret);
+ 
++	ret = devm_delayed_work_autocancel(dev, &hdmi->scramb_work,
++					   dw_hdmi_qp_scramb_work);
++	if (ret)
++		return ERR_PTR(ret);
++
+ 	ret = drm_bridge_attach(encoder, &hdmi->bridge, NULL,
+ 				DRM_BRIDGE_ATTACH_NO_CONNECTOR);
+ 	if (ret)
+@@ -1259,6 +1350,7 @@
+ 
+ void dw_hdmi_qp_suspend(struct device *dev, struct dw_hdmi_qp *hdmi)
+ {
++	cancel_delayed_work_sync(&hdmi->scramb_work);
+ 	disable_irq(hdmi->main_irq);
+ }
+ EXPORT_SYMBOL_GPL(dw_hdmi_qp_suspend);
+@@ -1267,6 +1359,9 @@
+ {
+ 	dw_hdmi_qp_init_hw(hdmi);
+ 	enable_irq(hdmi->main_irq);
++	if (READ_ONCE(hdmi->scramb_enabled))
++		schedule_delayed_work(&hdmi->scramb_work,
++				      msecs_to_jiffies(SCRAMB_POLL_DELAY_MS));
+ }
+ EXPORT_SYMBOL_GPL(dw_hdmi_qp_resume);
+ 
+diff --git a/drivers/gpu/drm/display/drm_bridge_connector.c b/drivers/gpu/drm/display/drm_bridge_connector.c
+--- a/drivers/gpu/drm/display/drm_bridge_connector.c
++++ b/drivers/gpu/drm/display/drm_bridge_connector.c
+@@ -397,6 +397,13 @@
+ 	if (!bridge)
+ 		return MODE_ERROR;
+ 
++	/* TMDS above HDMI 1.4 requires explicit sink SCDC support. */
++	if (tmds_rate > 340000000ULL &&
++	    (!connector->display_info.is_hdmi ||
++	     !connector->display_info.hdmi.scdc.supported ||
++	     !connector->display_info.hdmi.scdc.scrambling.supported))
++		return MODE_CLOCK_HIGH;
++
+ 	if (bridge->funcs->hdmi_tmds_char_rate_valid)
+ 		return bridge->funcs->hdmi_tmds_char_rate_valid(bridge, mode, tmds_rate);
+ 	else
+diff --git a/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c b/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c
+--- a/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c
++++ b/drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c
+@@ -91,6 +91,7 @@
+ 	struct regmap *vo_regmap;
+ 	struct rockchip_encoder encoder;
+ 	struct drm_connector *connector;
++	int hpd_irq;
+ 	struct dw_hdmi_qp *hdmi;
+ 	struct phy *phy;
+ 	struct gpio_desc *enable_gpio;
+@@ -548,18 +549,21 @@
+ 		dev_err(hdmi->dev, "failed to init bridge connector: %d\n", ret);
+ 		return ret;
+ 	}
+-
+-	platform_set_drvdata(pdev, hdmi);
+ 
+ 	ret = drm_connector_attach_encoder(hdmi->connector, encoder);
+ 	if (ret)
+ 		return ret;
+ 
+-	return devm_request_threaded_irq(hdmi->dev, hpd_irq,
++	hdmi->hpd_irq = hpd_irq;
++	ret = devm_request_threaded_irq(hdmi->dev, hpd_irq,
+ 					 cfg->ctrl_ops->hardirq_callback,
+ 					 cfg->ctrl_ops->irq_callback,
+ 					 IRQF_SHARED, "dw-hdmi-qp-hpd",
+ 					 hdmi);
++	if (!ret)
++		platform_set_drvdata(pdev, hdmi);
++
++	return ret;
+ }
+ 
+ static void dw_hdmi_qp_rockchip_unbind(struct device *dev,
+@@ -569,6 +573,7 @@
+ 	struct rockchip_hdmi_qp *hdmi = dev_get_drvdata(dev);
+ 
+ 	dev_set_drvdata(dev, NULL);
++	devm_free_irq(dev, hdmi->hpd_irq, hdmi);
+ 
+ 	cancel_delayed_work_sync(&hdmi->hpd_work);
+ 
+diff --git a/include/drm/drm_bridge.h b/include/drm/drm_bridge.h
+--- a/include/drm/drm_bridge.h
++++ b/include/drm/drm_bridge.h
+@@ -546,33 +546,6 @@
+ 	 */
+ 	enum drm_connector_status (*detect)(struct drm_bridge *bridge,
+ 					    struct drm_connector *connector);
+-
+-	/**
+-	 * @detect_ctx:
+-	 *
+-	 * Check if anything is attached to the bridge output.
+-	 *
+-	 * This callback is optional, if not implemented the bridge will be
+-	 * considered as always having a component attached to its output.
+-	 * Bridges that implement this callback shall set the
+-	 * DRM_BRIDGE_OP_DETECT flag in their &drm_bridge->ops.
+-	 *
+-	 * This is the atomic version of &drm_bridge_funcs.detect.
+-	 *
+-	 * To avoid races against concurrent connector state updates, the
+-	 * helper libraries always call this with ctx set to a valid context,
+-	 * and &drm_mode_config.connection_mutex will always be locked with
+-	 * the ctx parameter set to this ctx. This allows taking additional
+-	 * locks as required.
+-	 *
+-	 * RETURNS:
+-	 *
+-	 * &drm_connector_status indicating the bridge output status,
+-	 * or the error code returned by drm_modeset_lock(), -EDEADLK.
+-	 */
+-	int (*detect_ctx)(struct drm_bridge *bridge,
+-			  struct drm_connector *connector,
+-			  struct drm_modeset_acquire_ctx *ctx);
+ 
+ 	/**
+ 	 * @get_modes:
+@@ -900,6 +873,33 @@
+ 	 * Allows bridges to create bridge-specific debugfs files.
+ 	 */
+ 	void (*debugfs_init)(struct drm_bridge *bridge, struct dentry *root);
++
++	/**
++	 * @detect_ctx:
++	 *
++	 * Check if anything is attached to the bridge output.
++	 *
++	 * This callback is optional, if not implemented the bridge will be
++	 * considered as always having a component attached to its output.
++	 * Bridges that implement this callback shall set the
++	 * DRM_BRIDGE_OP_DETECT flag in their &drm_bridge->ops.
++	 *
++	 * This is the atomic version of &drm_bridge_funcs.detect.
++	 *
++	 * To avoid races against concurrent connector state updates, the
++	 * helper libraries always call this with ctx set to a valid context,
++	 * and &drm_mode_config.connection_mutex will always be locked with
++	 * the ctx parameter set to this ctx. This allows taking additional
++	 * locks as required.
++	 *
++	 * RETURNS:
++	 *
++	 * &drm_connector_status indicating the bridge output status,
++	 * or the error code returned by drm_modeset_lock(), -EDEADLK.
++	 */
++	int (*detect_ctx)(struct drm_bridge *bridge,
++			  struct drm_connector *connector,
++			  struct drm_modeset_acquire_ctx *ctx);
+ };
+ 
+ /**

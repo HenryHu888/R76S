@@ -1,0 +1,240 @@
+#!/usr/bin/python3
+"""Run one headless Mesa hardware render on the RK3576, checking IRQs and every RGBA component."""
+import argparse
+import contextlib
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import runpy
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+WIDTH, HEIGHT, CUTOFF = 257, 193, 82000
+PAN = Path("/usr/share/vulkan/icd.d/panfrost_icd.json")
+EGL = Path("/usr/share/glvnd/egl_vendor.d/50_mesa.json")
+MONITOR = Path("/usr/local/sbin/r76s-monitor")
+INSTALLED = Path("/usr/local/libexec/r76s/gpu-verify-run")
+# Cross-checked with both independent CPU and API readbacks.
+FIRST = ("4358005b2874facf", "cfd2fa2f46b31a1d", "0642f03e8918f23b", "83709446043dd445",
+         "16ca51f5178c54bf", "cc88f6662c102fed", "7ec9e10a8769b873", "cc43acefd1ad1d45")
+
+
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def environment(api, experimental, directory):
+    # The helper never inherits software-forcing, layer, debug, display,
+    # device selection, loader path, API override or proprietary driver flags.
+    check(api in ("gles", "vulkan"), "Unknown rendering API")
+    check(not experimental or api == "vulkan", "PanVK is a Vulkan-only option")
+    env = dict(LANG="C", LC_ALL="C", PATH="/usr/bin:/bin:/usr/sbin", HOME=directory,
+               XDG_RUNTIME_DIR=directory, XDG_CACHE_HOME=directory, MESA_SHADER_CACHE_DISABLE="true",
+               __EGL_VENDOR_LIBRARY_FILENAMES=str(EGL))
+    if api == "vulkan":
+        env.update(VK_DRIVER_FILES=str(PAN), VK_ICD_FILENAMES=str(PAN))
+        if experimental:
+            env["PAN_I_WANT_A_BROKEN_VULKAN_DRIVER"] = "1"
+    return env
+
+
+def irq(text=None):
+    if text is None:
+        text = Path("/proc/interrupts").read_text()
+    lines = text.splitlines()
+    check(lines and lines[0].split() == [f"CPU{k}" for k in range(8)], "Incomplete CPU IRQ columns")
+    result = {}
+    for line in lines[1:]:
+        fields = line.split()
+        if len(fields) < 12 or not fields[0].endswith(":"):
+            continue
+        desc = " ".join(fields[9:])
+        for number, kind in ((379, "job"), (380, "mmu"), (381, "gpu")):
+            if re.search(rf"\b{number}\b.*\bpanfrost-{kind}\b", desc):
+                check(kind not in result, "Duplicate Panfrost IRQ")
+                result[kind] = sum(map(int, fields[1:9]))
+    check("job" in result, "Missing RK3576 Panfrost job IRQ (INTID 379)")
+    return result
+
+
+def parse(log, api, frames):
+    lines = log.splitlines()
+    expected = f"PASS HARDWARE {api} frames={frames} width={WIDTH} height={HEIGHT} checked_bytes={frames*WIDTH*HEIGHT*4}"
+    check(lines.count(expected) == 1, "Incomplete hardware readback")
+    check(sum(bool(re.fullmatch(r"DRM renderD(\d+) device=226:\1 platform=27800000.gpu driver=panfrost",
+                                s)) for s in lines) == 1, "Missing live RK3576 render FD")
+    records = []
+    for line in lines:
+        if not line.startswith("FRAME "):
+            continue
+        i = len(records)
+        seed = (73*i + 17) % 256
+        match = re.fullmatch(rf"FRAME {i} seed={seed} pixels={WIDTH*HEIGHT} fnv1a64=([0-9a-f]{{16}})", line)
+        check(match, f"Unexpected frame sequence at {i}")
+        if i < len(FIRST):
+            check(match[1] == FIRST[i], f"Image fingerprint mismatch at frame {i}")
+        records.append(match[1])
+    check(len(records) == len(set(records)) == frames, "Missing or repeated frame")
+    return records
+
+
+def stop(process):
+    if process.poll() is not None:
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, sig)
+        try:
+            process.wait(timeout=2)
+            return
+        except sp.TimeoutExpired:
+            continue
+    raise ValueError("Render task did not exit")
+
+
+def supervise(command, env, temperature, clocks, counters, record, timeout=35):
+    peaks, frequency = {}, {}
+    record.update(peak_mC=peaks, devfreq_hz_samples=frequency, thermal_samples=0)
+
+    def sample():
+        values = temperature()
+        check(len(values) == 6 and "gpu-thermal" in values and
+              (not peaks or peaks.keys() == values.keys()), "Lost a thermal sensor")
+        for key, value in values.items():
+            peaks[key] = max(peaks.get(key, value), value)
+        record["thermal_samples"] += 1
+        check(-20000 < min(values.values()) <= max(values.values()) < CUTOFF, "Temperature invalid or too high")
+        hz = clocks()
+        if hz and hz > 0:
+            frequency[hz] = frequency.get(hz, 0) + 1
+
+    sample()
+    before = counters()
+    start = time.monotonic()
+    p = sp.Popen(command, env=env, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE,
+                 start_new_session=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        while True:
+            sample()
+            check(time.monotonic() < start + timeout, "Offscreen render timed out")
+            try:
+                log, warnings = p.communicate(timeout=0.08)
+                break
+            except sp.TimeoutExpired:
+                continue
+    finally:
+        try:
+            stop(p)
+        finally:
+            p.stdout.close()
+            p.stderr.close()
+    after = counters()
+    record.update(elapsed_s=round(time.monotonic()-start, 6), returncode=p.returncode,
+                  helper_log=log.splitlines(), diagnostics=warnings.splitlines())
+    sample()
+    check(before.keys() == after.keys(), "GPU IRQ set changed")
+    record["irq_delta"] = {k: after[k] - before[k] for k in before}
+    if p.returncode == 2:
+        return False
+    check(p.returncode == 0, "Renderer returned " + str(p.returncode))
+    check(record["irq_delta"]["job"] > 0 and min(record["irq_delta"].values()) >= 0,
+          "Panfrost job interrupt did not advance or counter reset")
+    record["frame_fnv1a64"] = parse(log, record["api"], record["frames"])
+    return True
+
+
+def layout(channels, release):
+    if release in channels:
+        return release
+    candidates = [k for k in channels if release.startswith(k + "-")]
+    check(len({tuple(channels[k]) for k in candidates}) == 1, "Unknown or ambiguous thermal layout")
+    return max(candidates, key=len)
+
+
+def board():
+    compatible = Path("/proc/device-tree/compatible").read_bytes().split(b"\0")
+    check(os.uname().machine == "aarch64" and b"rockchip,rk3576" in compatible and
+          set(compatible) & {b"friendlyelec,nanopi-r76s", b"friendlyarm,nanopi-r76s"},
+          "NanoPi R76S required")
+    gpu = Path("/sys/bus/platform/devices/27800000.gpu")
+    check((gpu / "driver").resolve(strict=True).name == "panfrost", "Mesa Panfrost kernel driver required")
+    check(b"rockchip,rk3576-mali" in (gpu / "of_node/compatible").read_bytes().split(b"\0"),
+          "Mali device tree mismatch")
+    release = os.uname().release
+    monitor = runpy.run_path(str(MONITOR))
+    selected = layout(monitor["CHANNELS"], release)
+    return (lambda: monitor["temperatures"](Path("/sys/class/thermal"), selected),
+            lambda: monitor["numeric"](Path("/sys/class/devfreq/27800000.gpu/cur_freq"), 1, 2_000_000_000))
+
+
+def interrupted(number, _frame):
+    raise InterruptedError("Interrupted by signal " + str(number))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--api", choices=("gles", "vulkan"), required=True)
+    parser.add_argument("--experimental-panvk", action="store_true",
+                        help="Opt into experimental G52 Vulkan support for this child process only")
+    parser.add_argument("--frames", type=int, default=8, help="1 to 64 independent, fully verified frames")
+    parser.add_argument("--out", type=Path, required=True, help="New JSON report")
+    args = parser.parse_args()
+    check(1 <= args.frames <= 64, "Expected 1 to 64 frames")
+    check(not args.experimental_panvk or args.api == "vulkan", "Experimental PanVK is Vulkan-only")
+    check(args.out.parent.is_dir() and not args.out.exists() and not args.out.is_symlink(), "Use a new report path")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupted)
+    location = Path(__file__).resolve().parent
+    binary = INSTALLED if location == Path("/usr/local/sbin") else location / "gpu-verify-run"
+    manifest = PAN if args.api == "vulkan" else EGL
+    record = dict(schema=1, status="failed", kernel=os.uname().release, api=args.api, width=WIDTH, height=HEIGHT,
+                  frames=args.frames, thermal_cutoff_mC=CUTOFF, experimental_panvk=args.experimental_panvk,
+                  utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
+    with args.out.open("x") as report:
+        try:
+            read, clocks = board()
+            record["helper_sha256"] = digest(binary)
+            record["manifest_sha256"] = digest(manifest)
+            if args.experimental_panvk:
+                print("Experimental Mesa PanVK on Mali-G52, process-local opt-in", flush=True)
+            with tempfile.TemporaryDirectory(dir=args.out.parent.resolve(), prefix=".r76s-graphics-") as temp:
+                command = [binary, args.api, str(args.frames)]
+                ok = supervise(command, environment(args.api, args.experimental_panvk, temp),
+                               read, clocks, irq, record)
+            record["status"] = "passed" if ok else "unavailable"
+        except (Exception, KeyboardInterrupt) as issue:
+            record["failure"] = str(issue)
+            raise
+        finally:
+            for line in record.get("helper_log", []):
+                print(line)
+            for line in record.get("diagnostics", []):
+                print(line, file=sys.stderr)
+            json.dump(record, report, allow_nan=False, indent=2)
+            report.write("\n")
+    if not ok:
+        print("Hardware API unavailable. Report", args.out, file=sys.stderr)
+        return 2
+    print("PASS GPU IRQ delta", record["irq_delta"], "peak mC", max(record["peak_mC"].values()),
+          "report", args.out)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError, KeyboardInterrupt, sp.SubprocessError) as exc:
+        sys.exit("Stopped: " + str(exc))

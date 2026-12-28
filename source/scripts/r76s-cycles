@@ -1,0 +1,147 @@
+#!/usr/bin/python3
+"""Compare per-task ARM PMU cycle rate to cpufreq on the R76S. No clock changes."""
+import argparse
+import ctypes as ct
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import statistics
+import struct
+import sys
+import time
+
+# include/uapi/linux/perf_event.h, asm-generic/unistd.h (AArch64).
+PERF_EVENT_OPEN=241
+ENABLE,DISABLE=0x2400,0x2401
+TIME_ENABLED,TIME_RUNNING=1,2
+DISABLED,PINNED=1,4
+CLOEXEC=8
+SYSFS=Path("/sys")
+
+def check(condition,message):
+    if not condition:
+        raise ValueError(message)
+
+def open_counter(cpu):
+    check(os.uname().machine=="aarch64","requires Linux AArch64")
+    check(os.sched_getaffinity(0)=={cpu},"measure on one CPU at a time")
+    # PERF_TYPE_HARDWARE / PERF_COUNT_HW_CPU_CYCLES. Bound to just our own
+    # thread and one CPU so the heterogeneous PMUs can select the correct bank.
+    data=struct.pack("<II5Q16x",0,64,0,0,0,TIME_ENABLED|TIME_RUNNING,DISABLED|PINNED)
+    attr=ct.create_string_buffer(data,64)
+    syscall=ct.CDLL(None,use_errno=True).syscall
+    syscall.restype=ct.c_long
+    fd=syscall(PERF_EVENT_OPEN,ct.byref(attr),0,cpu,-1,CLOEXEC)
+    if fd<0:
+        errno=ct.get_errno()
+        raise OSError(errno,"perf_event_open on CPU %d. %s. Use root on the host and stop competing PMU profilers."%(cpu,os.strerror(errno)))
+    return fd
+
+def calculate(raw,elapsed):
+    check(len(raw)==24,"PMU did not return a sample")
+    cycles,enabled,running=struct.unpack("<3Q",raw)
+    check(cycles and 0<running<=enabled,"PMU was inactive")
+    check(enabled*98<=running*100,"counter multiplexed or unavailable")
+    check(elapsed*94<=running*100<=elapsed*101,"measurement interrupted, retry on a quiet host")
+    hz=round(cycles*1_000_000_000/running)
+    return dict(cycles=cycles,elapsed_ns=elapsed,enabled_ns=enabled,running_ns=running,pmu_Hz=hz)
+
+def measure(cpu,ms):
+    # Keep the counted task busy. Read CLOCK_MONOTONIC_RAW on the same CPU.
+    buf=bytes(16384)
+    raw=time.CLOCK_MONOTONIC_RAW
+    fd=open_counter(cpu)
+    try:
+        start=time.clock_gettime_ns(raw)
+        fcntl.ioctl(fd,ENABLE,0)
+        end=start+ms*1_000_000
+        while time.clock_gettime_ns(raw)<end:
+            hashlib.sha256(buf).digest()
+        fcntl.ioctl(fd,DISABLE,0)
+        elapsed=time.clock_gettime_ns(raw)-start
+        check(os.sched_getaffinity(0)=={cpu},"CPU went offline or affinity changed")
+        sample=calculate(os.read(fd,24),elapsed)
+        check(ms*900_000<=elapsed<=ms*1_100_000,"measurement time out of range")
+        return sample
+    finally:
+        os.close(fd)
+
+def run_cpu(cpu,count,read,measure_one=measure):
+    old=os.sched_getaffinity(0)
+    check(cpu in old,f"CPU {cpu} is not in this task's available CPU set")
+    samples=[]
+    failures=[]
+    def state():
+        values=read(cpu)
+        check(values["peak_mC"]<82000,"temperature reached the 82 C test limit")
+        return values
+    try:
+        os.sched_setaffinity(0,{cpu})
+        state()
+        # Warm up a core for schedutil, without changing its governor or limits.
+        try:
+            measure_one(cpu,60)
+        except ValueError as exc:
+            failures.append("warmup "+str(exc))
+        for _ in range(count+3):
+            before=state()
+            try:
+                data=measure_one(cpu,80)
+            except ValueError as exc:
+                failures.append(str(exc))
+                continue
+            after=state()
+            samples.append(dict(data,before=before,after=after))
+            if len(samples)==count:
+                break
+    finally:
+        os.sched_setaffinity(0,old)
+    check(len(samples)==count,f"CPU {cpu} insufficient samples. "+", ".join(failures))
+    rates=[s["pmu_Hz"] for s in samples]
+    states=[s[k] for s in samples for k in ("before","after")]
+    return dict(cpu=cpu,pmu_median_Hz=int(statistics.median(rates)),pmu_min_Hz=min(rates),
+                pmu_max_Hz=max(rates),peak_mC=max(s["peak_mC"] for s in states),
+                samples=samples,retries=failures)
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cpu",type=int,choices=range(8),help="measure one CPU, default is all eight in sequence")
+    parser.add_argument("--samples",type=int,choices=range(3,16,2),default=5,help="80 ms samples per CPU")
+    parser.add_argument("--json",action="store_true")
+    a=parser.parse_args()
+    monitor=runpy.run_path(str(Path(__file__).resolve().with_name("r76s-monitor")))
+    ids=set(monitor["read"](Path("/proc/device-tree/compatible")).split("\0"))
+    check("rockchip,rk3576" in ids and ids & {"friendlyarm,nanopi-r76s","friendlyelec,nanopi-r76s"},"requires NanoPi R76S")
+    release=os.uname().release
+    def read(cpu):
+        p=SYSFS/"devices/system/cpu"/f"cpu{cpu}/cpufreq"
+        def freq(name):
+            khz=monitor["numeric"](p/name,1,4_000_000)
+            return khz*1000 if khz is not None else None
+        temps=monitor["temperatures"](SYSFS/"class/thermal",release)
+        return dict(peak_mC=max(temps.values()),driver_Hz=freq("cpuinfo_cur_freq"),
+                    scaling_Hz=freq("scaling_cur_freq"),limit_Hz=freq("scaling_max_freq"))
+    results=[]
+    def fmt(hz):
+        return "-" if hz is None else f"{hz/1_000_000:.1f}"
+    if not a.json:
+        print("CPU   PMU median [min..max] MHz    driver   scaling   limit MHz    peak C")
+    for cpu in range(8) if a.cpu is None else [a.cpu]:
+        r=run_cpu(cpu,a.samples,read)
+        results.append(r)
+        if not a.json:
+            state=r["samples"][-1]["after"]
+            fields=" ".join(f"{fmt(state[key]):>8}" for key in ("driver_Hz","scaling_Hz","limit_Hz"))
+            print(f"{cpu:3d}   {fmt(r['pmu_median_Hz']):>7} [{fmt(r['pmu_min_Hz'])}..{fmt(r['pmu_max_Hz'])}]  {fields}      {r['peak_mC']/1000:.1f}",flush=True)
+    if a.json:
+        print(json.dumps(dict(kernel=release,source="PERF_COUNT_HW_CPU_CYCLES",results=results)))
+    else:
+        print("PMU counts this task's active cycles. Driver, scaling and policy values are the last readings.")
+if __name__=="__main__":
+    try:
+        main()
+    except (ValueError,OSError) as error:
+        sys.exit("r76s-cycles: "+str(error))

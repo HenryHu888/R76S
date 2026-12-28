@@ -1,0 +1,621 @@
+#!/usr/bin/python3
+"""One controlled peer, two directions, whole-stream verification on an R76S bridge."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from contextlib import contextmanager, ExitStack, suppress
+import datetime
+import hashlib
+from ipaddress import IPv4Address, IPv4Network, IPv4Interface
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import signal
+import socket
+import struct
+import subprocess as sp
+import sys
+import time
+
+PORT = 55276
+MIB = 1024 * 1024
+HELLO = struct.Struct("!8sBBBBI16s")
+BLOCK = struct.Struct("!16sBBI")
+COUNT = struct.Struct("!I")
+MAGIC = b"R76SNIC1"
+BRIDGES = {"lan": "vmbr0", "wan": "vmbr1"}
+PCIE = {"lan": {"22000000.pcie", "2a200000.pcie"}, "wan": {"22400000.pcie", "2a210000.pcie"}}
+PRIVATE = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                  "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "198.18.0.0/15")))
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+IP = "/usr/sbin/ip"
+SYS = Path("/sys/class/net")
+STATS = ("rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_errors", "tx_errors", "rx_dropped",
+         "tx_dropped", "rx_crc_errors", "rx_missed_errors", "rx_over_errors", "rx_fifo_errors",
+         "tx_carrier_errors", "tx_fifo_errors")
+ERRORS = ("tx_errors", "rx_errors", "rx_missed", "align_errors", "align_errors32", "tx_underrun",
+          "tx_underrun32", "rx_mac_error", "rx_mac_missed", "rx_tcam_dropped", "rx_frame_too_long", "rx_runt")
+
+
+def require(ok, error):
+    if not ok:
+        raise ValueError(error)
+
+
+def valid_name(value):
+    require(value and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}", value), "invalid interface or namespace")
+    return value
+
+
+def ip(*args):
+    return json.loads(sp.check_output([IP, "-j", *args], env=ENV, timeout=4, stderr=sp.DEVNULL))
+
+
+def local_addresses():
+    return {row["ifname"]: row["addr_info"] for row in ip("address", "show")}
+
+
+def local_links():
+    return {row["ifname"]: row for row in ip("-d", "link", "show")}
+
+
+def v4_networks(rows):
+    return [IPv4Interface(f'{a["local"]}/{a["prefixlen"]}') for a in rows if a["family"] == "inet"]
+
+
+def check_addresses(source, peer):
+    a, b = IPv4Address(source), IPv4Address(peer)
+    require(a != b and any(a in net and b in net for net in PRIVATE), "two different private IPv4 endpoints required")
+    return a, b
+
+
+def direct(interface, source, peer):
+    """No DNS, default route, gateway, local destination or alternate egress."""
+    valid_name(interface)
+    a, b = check_addresses(source, peer)
+    addresses = local_addresses()
+    require(interface in addresses, "source interface absent")
+    candidates = [v.network for v in v4_networks(addresses[interface]) if v.ip == a]
+    require(len(candidates) == 1 and b in candidates[0] and candidates[0].prefixlen <= 31,
+            "source and peer must be on one directly attached subnet")
+    net = candidates[0]
+    require(net.prefixlen == 31 or not {a, b} & {net.network_address, net.broadcast_address},
+            "network or broadcast address")
+    require(all(b != v.ip for rows in addresses.values() for v in v4_networks(rows)), "peer is a local address")
+    default = ip("-4", "route", "show", "default")
+    require(not any(route.get("gateway") == peer for route in default), "gateway is not a test peer")
+    for pin in ([], ["oif", interface]):
+        routes = ip("-4", "route", "get", peer, "from", source, *pin)
+        require(len(routes) == 1 and routes[0].get("dev") == interface and "gateway" not in routes[0]
+                and routes[0].get("type", "unicast") == "unicast" and routes[0]["dst"] == peer,
+                "unexpected route or egress interface")
+    return str(net)
+
+
+def bridge_layout():
+    links, addresses = local_links(), local_addresses()
+    for port, bridge in BRIDGES.items():
+        require(links[bridge]["linkinfo"]["info_kind"] == "bridge" and links[port].get("master") == bridge,
+                f"incorrect bridge membership for {port}")
+        require(not addresses[port], f"host address on physical {port}")
+    require(not addresses["vmbr1"], "host address on vmbr1")
+    management = v4_networks(addresses["vmbr0"])
+    require(management, "vmbr0 management IPv4 absent")
+    return links, addresses, management
+
+
+def host_bridges(which, source, peer):
+    links, addresses, management = bridge_layout()
+    require("LOWER_UP" in links[which]["flags"], f"{which} link down")
+    if which == "wan":
+        a, b = check_addresses(source, peer)
+        require(all(a not in v.network and b not in v.network for v in management), "WAN overlaps management subnet")
+        host_ips = {v.ip for rows in addresses.values() for v in v4_networks(rows)}
+        require(not host_ips & {a, b}, "WAN endpoint is a host IP")
+    return links
+
+
+@contextmanager
+def in_namespace(fd):
+    # Only this process's current thread enters the existing namespace. Socket
+    # ownership stays there after restoring the thread and starting workers.
+    if fd is None:
+        yield
+        return
+    saved = os.open("/proc/thread-self/ns/net", os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        require(os.fstat(saved).st_ino != os.fstat(fd).st_ino, "WAN cannot use host namespace")
+        os.setns(fd, os.CLONE_NEWNET)
+        try:
+            yield
+        finally:
+            os.setns(saved, os.CLONE_NEWNET)
+    finally:
+        os.close(saved)
+
+
+def open_namespace(stack, which, name):
+    if which == "lan":
+        require(name is None, "LAN must use vmbr0 directly")
+        return None
+    require(name, "WAN needs an existing dedicated network namespace")
+    fd = os.open("/run/netns/" + valid_name(name), os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    stack.callback(os.close, fd)
+    return fd
+
+
+def client_path(which, source, peer, fd):
+    require((fd is not None) == (which == "wan"), "incorrect endpoint namespace")
+    host = host_bridges(which, source, peer)
+    with in_namespace(fd):
+        interface = "vmbr0"
+        if which == "wan":
+            local = local_links()
+            interfaces = [item for name, item in local.items() if name != "lo"]
+            require(len(interfaces) == 1 and not ip("-4", "route", "show", "default"),
+                    "WAN namespace must have one interface and no default route")
+            endpoint = interfaces[0]
+            require(endpoint["linkinfo"]["info_kind"] == "veth" and "LOWER_UP" in endpoint["flags"],
+                    "WAN namespace must use an active veth")
+            interface = valid_name(endpoint["ifname"])
+            ports = [p for p in host.values() if p["ifindex"] == endpoint["link_index"]
+                     and p.get("link_index") == endpoint["ifindex"] and p.get("master") == "vmbr1"
+                     and p.get("linkinfo", {}).get("info_kind") == "veth"]
+            require(len(ports) == 1 and not ports[0].get("linkinfo", {}).get("info_slave_data", {}).get("hairpin"),
+                    "WAN namespace is not attached to vmbr1")
+        direct(interface, source, peer)
+    return interface
+
+
+def read_into(conn, buf):
+    view = memoryview(buf)
+    while view:
+        n = conn.recv_into(view)
+        require(n > 0, "early end of stream")
+        view = view[n:]
+
+
+def read_exact(conn, n):
+    result = bytearray(n)
+    read_into(conn, result)
+    return bytes(result)
+
+
+def bound_socket(stack, interface, address, listener=False):
+    sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+    sock.settimeout(8)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode() + b"\0")
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x20)  # CS1 background traffic
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    if listener:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((address, PORT if listener else 0))
+    require(sock.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 16).rstrip(b"\0") == interface.encode(),
+            "socket interface binding failed")
+    return sock
+
+
+def connect(stack, args, interface, fd):
+    """Only contact the configured private peer. It must identify this protocol first."""
+    conns = []
+    nonce = None
+    with in_namespace(fd):
+        for i in range(args.streams):
+            sock = bound_socket(stack, interface, args.bind)
+            sock.connect((args.peer, PORT))
+            header = read_exact(sock, HELLO.size)
+            fields = HELLO.unpack(header)
+            if nonce is None:
+                nonce = fields[-1]
+            require(header == hello(args, i, nonce), "peer identity, role or transfer plan mismatch")
+            sock.sendall(b"OK" + nonce)
+            conns.append(sock)
+    return conns, nonce
+
+
+def hello(args, index, nonce):
+    return HELLO.pack(MAGIC, int(args.which == "wan"), index, args.streams, 0, args.mib, nonce)
+
+
+def listen(stack, args):
+    listener = bound_socket(stack, args.interface, args.bind, True)
+    listener.settimeout(60)
+    listener.listen(args.streams)
+    nonce = os.urandom(16)
+    conns = []
+    print("Ready for one controlled test on TCP", PORT, flush=True)
+    for i in range(args.streams):
+        sock, remote = listener.accept()
+        stack.enter_context(sock)
+        sock.settimeout(8)
+        listener.settimeout(8)
+        require(remote[0] == args.peer and sock.getsockname()[0] == args.bind, "unapproved test source")
+        sock.sendall(hello(args, i, nonce))
+        require(read_exact(sock, 18) == b"OK" + nonce, "handshake mismatch")
+        conns.append(sock)
+    listener.close()
+    return conns, nonce
+
+
+def retrans(sock):
+    # Linux struct tcp_info, fixed UAPI prefix through tcpi_total_retrans.
+    return struct.unpack_from("=I", sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104), 100)[0]
+
+
+def stream(sock, index, nonce, direction, mib, client):
+    """Every MiB has a unique stream, direction and block tag. Hash all bytes at both ends."""
+    send = (direction == "tx") == client
+    # Rotate an incompressible window, so a stale page at the same offset
+    # does not repeat unchanged in the next block. No external file is read.
+    storage = memoryview(bytearray(os.urandom(MIB)) * 2 if send else bytearray(MIB))
+    digest = hashlib.sha256()
+    phase = int(direction == "rx")
+    go = b"GO" + bytes([phase])
+    if client:
+        sock.sendall(go)
+    else:
+        require(read_exact(sock, 3) == go, "unexpected phase")
+    start = retrans(sock) if send else 0
+    for ordinal in range(mib):
+        offset = (ordinal * 65537) % MIB if send else 0
+        block = storage[offset:offset + MIB]
+        tag = (nonce, index, phase, ordinal)
+        if send:
+            BLOCK.pack_into(block, 0, *tag)
+            sock.sendall(block)
+        else:
+            read_into(sock, block)
+            require(BLOCK.unpack_from(block) == tag, f"stream {index} block {ordinal} tag mismatch")
+        digest.update(block)
+    if send:
+        sock.sendall(digest.digest())
+        require(read_exact(sock, 32) == digest.digest(), f"peer rejected stream {index}")
+        retries = retrans(sock) - start
+        require(retries >= 0, "TCP retransmission counter reset")
+        sock.sendall(COUNT.pack(retries))
+    else:
+        require(read_exact(sock, 32) == digest.digest(), f"stream {index} SHA256 mismatch")
+        sock.sendall(digest.digest())
+        retries = COUNT.unpack(read_exact(sock, 4))[0]
+    if direction == "rx":
+        sock.shutdown(socket.SHUT_WR)
+        require(sock.recv(1) == b"", "unexpected trailing bytes")
+    return {"index": index, "bytes": mib * MIB, "sha256": digest.hexdigest(), "sender_retransmits": retries}
+
+
+def transfer(args, conns, nonce, direction, report, check):
+    require(len(conns) == args.streams, "wrong stream count")
+    results = report["streams"] = [None] * args.streams
+    # Peer-side timing must exclude the board's route, FDB and counter reads.
+    marker = b"START-" + direction.encode()
+    if args.role == "run":
+        conns[0].sendall(marker)
+        require(read_exact(conns[0], 2) == b"OK", "peer not ready")
+    else:
+        require(read_exact(conns[0], len(marker)) == marker, "incorrect phase marker")
+        conns[0].sendall(b"OK")
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=args.streams) as pool:
+        try:
+            jobs = {pool.submit(stream, c, i, nonce, direction, args.mib, args.role == "run"): i
+                    for i, c in enumerate(conns)}
+            pending = set(jobs)
+            while pending:
+                done, pending = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+                for job in done:
+                    results[jobs[job]] = job.result()
+                if pending:
+                    check()
+                require(time.monotonic() - start < 240, "transfer timed out")
+        except BaseException:
+            for sock in conns:
+                with suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+            raise
+        finally:
+            report["seconds"] = round(time.monotonic() - start, 6)
+    count = sum(result["bytes"] for result in results)
+    check()
+    require(count == args.mib * args.streams * MIB, "incomplete byte count")
+    report.update(verified_bytes=count, Mbps=round(count * 8 / report["seconds"] / 1e6, 3),
+                  retransmits=sum(r["sender_retransmits"] for r in results))
+
+
+def confirm_egress(args, fd, interface):
+    """The connected peer must be learned on the physical port, not a VM tap."""
+    with in_namespace(fd):
+        direct(interface, args.bind, args.peer)
+        neighbors = ip("-4", "neigh", "show", "to", args.peer, "dev", interface)
+        require(len(neighbors) == 1 and "lladdr" in neighbors[0], "direct peer neighbor missing")
+        mac = neighbors[0]["lladdr"].lower()
+    require(re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac), "invalid neighbor entry")
+    table = json.loads(sp.check_output(["/usr/sbin/bridge", "-j", "fdb", "show",
+                                         "br", BRIDGES[args.which], "dynamic"],
+                                        env=ENV, timeout=4, stderr=sp.DEVNULL))
+    ports = {row.get("ifname", row.get("dev")) for row in table if row.get("mac", "").lower() == mac}
+    require(ports == {args.which}, "peer not learned on selected physical port")
+
+
+def ring_counters(text):
+    # 9.016.01 exposes ring progress, not per-queue packet counts. Do not
+    # serialize other driver_var fields, descriptor contents or register dumps.
+    fields = {}
+    for name, value in re.findall(r"(?m)^(num_[rt]x_rings|(?:cur|dirty)_[rt]x[0-9]+)\s+(0x[0-9a-fA-F]+)\s*$", text):
+        require(name not in fields and int(value, 16) < 2**32, "invalid ring counter " + name)
+        fields[name] = int(value, 16)
+    out = {}
+    for side, limit in (("rx", 4), ("tx", 2)):
+        rings = fields.get("num_" + side + "_rings", 0)
+        require(1 <= rings <= limit, f"unexpected {side} ring count")
+        for index in range(rings):
+            key = f"{side}{index}"
+            require(all(p + "_" + key in fields for p in ("cur", "dirty")), "missing ring " + key)
+            out[key] = {p: fields[p + "_" + key] for p in ("cur", "dirty")}
+    return out
+
+
+def driver_layout(text):
+    names = ("EnableRss", "min_irq_nvecs", "irq_nvecs", "HwCurrIsrVer", "HwSuppNumRxQueues", "HwSuppNumTxQueues")
+    result = {name: int(value, 16) for name, value in re.findall(
+        r"(?m)^(\w+)\s+(0x[0-9a-fA-F]+)\s*$", text) if name in names}
+    require(result.keys() == set(names) and result["EnableRss"] in (0, 1), "invalid r8125 RSS/MSI information")
+    return result
+
+
+def errors(text):
+    values = {k: int(v) for k, v in re.findall(r"(?m)^\s*(\w+):\s*(\d+)\s*$", text) if k in ERRORS}
+    require(set(values) == set(ERRORS), "incomplete r8125 ethtool error counters")
+    return values
+
+
+def irq_counters(lines, vectors):
+    require(lines and lines[0].split() == ["CPU" + str(i) for i in range(8)], "need eight online CPUs")
+    result = {}
+    for line in lines[1:]:
+        number, _, tail = line.partition(":")
+        key = number.strip()
+        if key in vectors:
+            numbers = tail.split()[:8]
+            require(len(numbers) == 8 and all(v.isdecimal() for v in numbers), "bad MSI counter")
+            result[key] = list(map(int, numbers))
+    require(result and result.keys() == vectors, "missing active MSI counters")
+    return result
+
+
+def read(path):
+    return path.read_text().strip()
+
+
+def hardware(which):
+    nic = SYS / which
+    dev = (nic / "device").resolve(strict=True)
+    require(PCIE[which] & set(dev.parts) and read(dev / "vendor") == "0x10ec"
+            and read(dev / "device") == "0x8125" and (dev / "driver").resolve().name == "r8125",
+            "RTL8125 driver or PCIe controller mismatch")
+    require((nic / "master").resolve(strict=True) == (SYS / BRIDGES[which]).resolve(strict=True),
+            "physical bridge changed")
+    carrier = int(read(nic / "carrier"))
+    layout = {"pci": dev.name, "ifindex": int(read(nic / "ifindex")), "mtu": int(read(nic / "mtu")),
+              "carrier": carrier, "carrier_changes": int(read(nic / "carrier_changes")),
+              "speed_Mbps": int(read(nic / "speed")) if carrier else None,
+              "duplex": read(nic / "duplex") if carrier else None,
+              "pcie_speed": read(dev / "current_link_speed"), "pcie_width": int(read(dev / "current_link_width"))}
+    variables = read(Path("/proc/net/r8125") / which / "debug/driver_var")
+    rings = ring_counters(variables)
+    layout["driver"] = driver_layout(variables)
+    queues = sorted(q.name.replace("-", "") for q in (nic / "queues").glob("[rt]x-[0-9]*"))
+    require(queues == sorted(rings), "driver and active sysfs queue counts disagree")
+    vectors = {p.name for p in (dev / "msi_irqs").glob("[0-9]*") if p.name.isdigit()}
+    require(len(vectors) == layout["driver"]["irq_nvecs"], "driver and PCI MSI vector counts disagree")
+    irq = irq_counters(Path("/proc/interrupts").read_text().splitlines(), vectors)
+    tally = sp.check_output(["/usr/sbin/ethtool", "-S", which], text=True, timeout=4, env=ENV, stderr=sp.DEVNULL)
+    return {"monotonic_ns": time.monotonic_ns(), "link": layout, "rings": rings, "msi_per_cpu": irq,
+            "stats": {field: int(read(nic / "statistics" / field)) for field in STATS}, "ethtool": errors(tally)}
+
+
+def link_ready(snapshot):
+    link = snapshot["link"]
+    require(link["carrier"] == 1 and link["duplex"].lower() == "full" and link["speed_Mbps"] == 2500,
+            "selected RTL8125 must have a 2500 Mb/s full-duplex link")
+    require(link["pcie_speed"].startswith("5.0 GT/s") and link["pcie_width"] == 1, "expected PCIe Gen2 x1")
+
+
+def descriptor_delta(a, b, seconds):
+    value = (b - a) % 2**32
+    # A single 32-bit wrap is possible. Reject arbitrary resets and implausible jumps.
+    require(0 <= a < 2**32 and 0 <= b < 2**32 and value <= 65536 + seconds * 6_000_000,
+            "ring reset or implausible descriptor delta")
+    return value
+
+
+def summarize(row, direction, issues):
+    before, after = row["before"], row["after"]
+    link_ready(before)
+    require(after["link"] == before["link"], "link, carrier, or PCIe state changed")
+    elapsed = (after["monotonic_ns"] - before["monotonic_ns"]) / 1e9
+    require(0 < elapsed <= 260, "unexpected hardware observation interval")
+    report = row["delta"] = {}
+    for name in ("stats", "ethtool"):
+        require(before[name].keys() == after[name].keys(), f"{name} counter layout changed")
+        report[name] = {key: after[name][key] - val for key, val in before[name].items()}
+        require(min(report[name].values()) >= 0, f"{name} counter reset")
+    for name in ("rings", "msi_per_cpu"):
+        require(before[name].keys() == after[name].keys(), f"{name} layout changed")
+    report["descriptors"] = {
+        key: {k: descriptor_delta(v, after["rings"][key][k], elapsed) for k, v in fields.items()}
+        for key, fields in before["rings"].items()
+    }
+    report["msi_per_cpu"] = {
+        key: [y - x for x, y in zip(values, after["msi_per_cpu"][key], strict=True)]
+        for key, values in before["msi_per_cpu"].items()
+    }
+    irq = [v for counts in report["msi_per_cpu"].values() for v in counts]
+    require(min(irq) >= 0 and sum(irq) > 0, "MSI counters reset or inactive")
+    require(report["stats"][direction + "_bytes"] >= row["verified_bytes"], "physical byte delta below payload")
+    active = [k for k, v in report["descriptors"].items() if k.startswith(direction) and v["cur"]]
+    require(active, "no descriptor progress on selected port")
+    report["active_data_queues"] = sorted(active)
+    if len(active) < 2:
+        issues.append(direction + " used fewer than two data queues")
+    if direction == "rx" and not before["link"]["driver"]["EnableRss"]:
+        issues.append("r8125 reports RSS disabled")
+    if row["retransmits"]:
+        issues.append(direction + " TCP sender retransmits")
+    if any(report["stats"][key] for key in STATS[4:]) or any(report["ethtool"].values()):
+        issues.append(direction + " physical errors or drops increased")
+
+
+class Guard:
+    def __init__(self, report):
+        self.report = report
+        self.read = runpy.run_path("/usr/local/sbin/r76s-monitor")["temperatures"]
+        self.taint = int(read(Path("/proc/sys/kernel/tainted")))
+        self.check()
+
+    def check(self):
+        sensors = self.read(Path("/sys/class/thermal"), os.uname().release)
+        require(len(sensors) == 6, "TSADC sensors missing")
+        peak = max(sensors.values())
+        self.report["peak_mC"] = max(peak, self.report.get("peak_mC", peak))
+        require(peak < 85000, "thermal cutoff at 85 C")
+        require(int(read(Path("/proc/sys/kernel/tainted"))) == self.taint, "kernel taint changed")
+
+
+def board():
+    ids = set(Path("/proc/device-tree/compatible").read_bytes().split(b"\0"))
+    require(b"rockchip,rk3576" in ids and ids & {b"friendlyarm,nanopi-r76s", b"friendlyelec,nanopi-r76s"},
+            "R76S board required")
+    edition = read(Path("/etc/r76s/edition"))
+    require(edition in ("debian", "pve"), "unknown R76S build")
+    return edition
+
+
+def inspect(report):
+    report["edition"] = board()
+    bridge_layout()
+    report["bridges"] = BRIDGES
+    report["ports"] = {}
+    failed = []
+    for name in BRIDGES:
+        try:
+            snap = report["ports"][name] = hardware(name)
+            if not snap["link"]["carrier"]:
+                report["issues"].append(name + " link down")
+            if not snap["link"]["driver"]["EnableRss"]:
+                report["issues"].append(name + " RSS disabled")
+        except (OSError, ValueError, KeyError, sp.SubprocessError) as exc:
+            failed.append(name)
+            report["ports"][name] = {"error": str(exc)}
+    require(not failed, "incomplete passive inspection on " + ", ".join(failed))
+    report["status"] = "observed"
+    print("Passive counters only, no traffic sent")
+
+
+def run_board(args, report):
+    report["edition"] = board()
+    report["bridge"] = BRIDGES[args.which]
+    safety = Guard(report)
+    with ExitStack() as stack:
+        fd = open_namespace(stack, args.which, args.namespace)
+        interface = client_path(args.which, args.bind, args.peer, fd)
+        report["initial"] = hardware(args.which)
+        link_ready(report["initial"])
+        try:
+            conns, nonce = connect(stack, args, interface, fd)
+            for direction in ("tx", "rx"):
+                row = report["phases"][direction] = {"status": "failed"}
+                require(client_path(args.which, args.bind, args.peer, fd) == interface, "endpoint changed")
+                confirm_egress(args, fd, interface)
+                safety.check()
+                row["before"] = hardware(args.which)
+                link_ready(row["before"])
+                try:
+                    transfer(args, conns, nonce, direction, row, safety.check)
+                finally:
+                    row["after"] = hardware(args.which)
+                confirm_egress(args, fd, interface)
+                require(client_path(args.which, args.bind, args.peer, fd) == interface, "endpoint changed")
+                summarize(row, direction, report["issues"])
+                if row["Mbps"] < args.min_mbps:
+                    report["issues"].append(direction + " below requested goodput")
+                row["status"] = "verified"
+        finally:
+            report["final"] = hardware(args.which)
+            safety.check()
+        require(report["initial"]["link"] == report["final"]["link"], "link changed during run")
+
+
+def run_peer(args, report):
+    # Never offer a listener on the target R76S host.
+    require(not Path("/etc/r76s/edition").exists(), "use a separate controlled Linux peer")
+    valid_name(args.interface)
+    direct(args.interface, args.bind, args.peer)
+    with ExitStack() as stack:
+        conns, nonce = listen(stack, args)
+        for direction in ("tx", "rx"):
+            row = report["phases"][direction] = {"status": "failed"}
+            transfer(args, conns, nonce, direction, row, lambda: None)
+            row["status"] = "verified"
+
+
+def interrupted(signum, frame):
+    raise InterruptedError(f"stopped by signal {signum}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("role", choices=("inspect", "run", "peer"), help="inspect or run on R76S, peer on a trusted Linux host")
+    parser.add_argument("--which", choices=BRIDGES, help="R76S physical port, required for run and peer")
+    parser.add_argument("--bind", help="existing local private IPv4 address for run and peer")
+    parser.add_argument("--peer", help="one explicitly controlled on-link IPv4 address for run and peer")
+    parser.add_argument("--interface", help="peer role only, existing interface on the separate host")
+    parser.add_argument("--namespace", help="WAN run only, existing single-veth namespace attached to vmbr1")
+    parser.add_argument("--streams", type=int, choices=range(1, 9), default=4)
+    parser.add_argument("--mib", type=int, default=128, help="1–8192 MiB per stream in each direction")
+    parser.add_argument("--min-mbps", type=int, default=0, help="optional minimum verified Mbps each direction")
+    parser.add_argument("--out", type=Path, required=True, help="new JSON file, including on failure")
+    args = parser.parse_args()
+    report = {"schema": 1, "role": args.role, "port": args.which, "kernel": os.uname().release,
+              "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+              "streams": args.streams, "MiB_per_stream": args.mib, "requested_min_Mbps": args.min_mbps,
+              "status": "failed", "phases": {}, "issues": []}
+    with args.out.open("x") as handle:
+        try:
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                signal.signal(sig, interrupted)
+            if args.role == "inspect":
+                require(not any((args.which, args.bind, args.peer, args.namespace, args.interface, args.min_mbps)),
+                        "inspect needs only --out")
+                inspect(report)
+            else:
+                require(args.which and args.bind and args.peer, "--which, --bind and --peer required")
+                check_addresses(args.bind, args.peer)
+                require(1 <= args.mib <= 8192 and 0 <= args.min_mbps <= 2500, "invalid transfer size or rate threshold")
+                if args.role == "run":
+                    require(os.geteuid() == 0 and args.interface is None, "run as root, omit --interface on R76S")
+                    run_board(args, report)
+                else:
+                    require(args.namespace is None and args.min_mbps == 0, "omit --namespace and --min-mbps on peer")
+                    run_peer(args, report)
+                report["status"] = "review" if report["issues"] else "verified"
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, sp.SubprocessError, KeyboardInterrupt) as exc:
+            report["error"] = str(exc) or type(exc).__name__
+            print("Stopped:", report["error"], file=sys.stderr)
+        finally:
+            json.dump(report, handle, indent=2, allow_nan=False)
+            handle.write("\n")
+    for direction, row in report["phases"].items():
+        if row["status"] == "verified":
+            print("R76S", direction, row["verified_bytes"], "verified bytes", row["Mbps"], "Mbps",
+                  row["retransmits"], "TCP retransmits")
+    for issue in report["issues"]:
+        print("Review:", issue, file=sys.stderr)
+    return {"failed": 1, "review": 2, "verified": 0, "observed": 0}[report["status"]]
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except OSError as exc:
+        raise SystemExit(str(exc))

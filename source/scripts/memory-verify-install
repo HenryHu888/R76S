@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+root=${1:?offline image root}
+[[ $(realpath -e "$root") == "$root" && $root == /build/* && $root != /build/rootfs/* && -f $root/etc/debian_version ]]
+stage=/build/r13-onnx/memory-verify/stage
+(cd "$stage"; sha256sum -c --strict SHA256SUMS)
+(cd /repo; sha256sum -c --strict "$stage/INPUTS.sha256")
+for name in monitor ddr bench; do
+    cmp "/repo/scripts/r76s-$name" "$root/usr/local/sbin/r76s-$name"
+done
+install -Dm755 "$stage/memory-verify-run" "$root/usr/local/libexec/r76s/memory-verify-run"
+install -Dm755 "$stage/r76s-memory-verify" "$root/usr/local/sbin/r76s-memory-verify"
+echo 'PASS supervised native ARM64 memory checker installed'

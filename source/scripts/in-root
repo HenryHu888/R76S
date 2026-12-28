@@ -1,0 +1,25 @@
+#!/bin/bash
+# Mount namespaces are discarded when the child exits, including on failure.
+set -euo pipefail
+if [[ ! -v R76S_IN_NS ]]; then
+    export R76S_IN_NS=1
+    exec unshare --mount --uts --pid --fork --kill-child --mount-proc "$0" "$@"
+fi
+base=/build/rootfs/$1
+shift
+case "$base" in
+    /build/rootfs/base|/build/rootfs/debian|/build/rootfs/pve|/build/rootfs/ct|/build/rootfs/ct-check|/build/rootfs/desktop-check) ;;
+    *) exit 2 ;;
+esac
+mount --make-rprivate /
+hostname "$(cat "$base/etc/hostname")"
+mount -t proc proc "$base/proc"
+mount --bind /sys "$base/sys"
+mount -o remount,bind,ro "$base/sys"
+mount --bind /dev "$base/dev"
+mount -t devpts devpts "$base/dev/pts" -o newinstance,ptmxmode=0666,mode=620,gid=5
+mount -t tmpfs tmpfs "$base/run"
+mkdir -p "$base/run/lock"
+cp -L /etc/resolv.conf "$base/etc/resolv.conf"
+exec chroot "$base" /usr/bin/env -i DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root SYSTEMD_OFFLINE=1 "$@"

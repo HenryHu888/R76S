@@ -1,0 +1,660 @@
+#!/usr/bin/python3
+"""Check RK3576 MPP, RGA and DMA-BUF against independent software pixels."""
+import argparse
+import datetime
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import resource
+import runpy
+import shutil
+import signal
+import struct
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+CPU = "/usr/bin/ffmpeg"
+PROBE = "/usr/bin/ffprobe"
+RK = "/usr/local/bin/ffmpeg-rk"
+SAMPLES = Path("/usr/share/r76s/samples")
+VIDEO = {"h264": "sample.h264", "hevc": "sample.hevc", "vp9": "vp9.ivf", "av1": "av1.ivf"}
+SIZE, SMALL, COUNT = (640, 360), (320, 180), 12
+PLANES = "YUV"
+LIMITS = {"encode": (32, 31, 31), "jpeg-encode": (30, 29, 29),
+          "jpeg-decode": (40, 40, 40), "scale": (24, 22, 22), "transcode": (24, 22, 22)}
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "AV_LOG_FORCE_NOCOLOR": "1"}
+RGA = "scale_rkrga=w=320:h=180:format=nv12"
+RAW = ["-f", "rawvideo", "-pixel_format", "nv12", "-video_size", "640x360", "-framerate", "24"]
+MAP = ["-map", "0:v:0", "-an", "-sn", "-dn"]
+PACE = ["-readrate", "0.75", "-readrate_initial_burst", "0.01"]
+# On both kernel trees the GIC hwirq is the DT SPI number + 32.
+ENGINES = {
+    "dec": ("27b00100", "rkv-decoder-rk3576", 340),
+    "enc0": ("27a00000", "rkv-encoder-rk3576-core", 342),
+    "enc1": ("27a10000", "rkv-encoder-rk3576-core", 419),
+    "jpegd": ("27910000", "rkv-jpeg-decoder-v1", 363),
+    "jpege": ("27910800", "rkv-jpeg-encoder-v1", 362),
+    "rga0": ("27920000", "rga2", 360),
+    "rga1": ("27930000", "rga2", 361),
+}
+# RGA MMUs share the two RGA lines, not separate error counters.
+MMUS = {"dec_mmu": 341, "enc0_mmu": 343, "enc1_mmu": 420, "jpeg_mmu": 364}
+GROUPS = {"dec": ["dec"], "enc": ["enc0", "enc1"], "jpegd": ["jpegd"],
+          "jpege": ["jpege"], "rga": ["rga0", "rga1"]}
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def frames(data, size=SIZE):
+    stride = size[0] * size[1] * 3 // 2
+    require(len(data) == COUNT * stride, f"{len(data)} bytes, expected {COUNT} NV12 frames of {stride}")
+    return [data[i:i+stride] for i in range(0, len(data), stride)]
+
+
+def marker(index, bit):
+    return (208, 72, 184) if index & (1 << bit) else (48, 184, 72)
+
+
+def stamped(original):
+    """Only encoder and scaler inputs receive a four-bit YUV frame counter."""
+    w, h = SIZE
+    out = bytearray()
+    for index, frame in enumerate(frames(original)):
+        buf = bytearray(frame)
+        levels = [marker(index, bit) for bit in range(4)]
+        row_y = b"".join(bytes([y]) * (w // 4) for y, u, v in levels)
+        row_uv = b"".join(bytes([u, v]) * (w // 8) for y, u, v in levels)
+        buf[:w*32] = row_y * 32
+        buf[w*h:w*(h+16)] = row_uv * 16
+        out.extend(buf)
+    return bytes(out)
+
+
+def marker_error(planes, size, index):
+    # Sample interiors to tolerate changes at block edges and chroma siting.
+    w, h = size
+    worst = 0
+    for bit in range(4):
+        for c, target in enumerate(marker(index, bit)):
+            width = w if c == 0 else w // 2
+            left = (2 * bit + 1) * width // 8 - 4
+            top = (h if c == 0 else h // 2) // 24 - 2
+            total = sum(sum(planes[c][r*width+left:r*width+left+8]) for r in range(top, top+4))
+            worst = max(worst, abs(total / 32 - target))
+    return worst
+
+
+def psnr(a, b):
+    if a == b:
+        return None  # exact; keep the JSON standard-compliant
+    error = sum((x - y) ** 2 for x, y in zip(a, b))
+    return 10 * math.log10(255 ** 2 * len(a) / error)
+
+
+def compare(reference, observed, size, mode, record):
+    expected, actual = frames(reference, size), frames(observed, size)
+    n = size[0] * size[1]
+    record.update(size=size, format="nv12", check=mode, frames=[])
+    faults = []
+    for index, (a, b) in enumerate(zip(expected, actual)):
+        row = {"index": index, "reference_sha256": sha(a), "sha256": sha(b)}
+        record["frames"].append(row)
+        if mode == "exact":
+            if a != b:
+                diffs = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+                row.update(first_byte=diffs[0], different_bytes=len(diffs))
+                faults.append(f"frame {index} NV12 mismatch at byte {diffs[0]}")
+            continue
+        x = (a[:n], a[n::2], a[n+1::2])
+        y = (b[:n], b[n::2], b[n+1::2])
+        values = [psnr(src, dst) for src, dst in zip(x, y)]
+        row["psnr_db"] = [None if v is None else round(v, 4) for v in values]
+        row["marker_error"] = marker_error(y, size, index)
+        if row["marker_error"] > 20:
+            faults.append(f"frame {index} counter or color mismatch")
+        for channel, score, limit in zip(PLANES, values, LIMITS[mode]):
+            if score is not None and score < limit:
+                faults.append(f"frame {index} {channel} PSNR {score:.2f} < {limit}")
+    require(not faults, ", ".join(faults[:4]))
+
+
+def check_stream(data, codec, size):
+    streams, pictures = data.get("streams", []), data.get("frames", [])
+    require(len(streams) == 1 and len(pictures) == COUNT, "wrong stream or decoded frame count")
+    v = streams[0]
+    require(v["codec_name"] == codec and int(v["nb_read_frames"]) == COUNT, "codec/count mismatch")
+    require(v["pix_fmt"] in (("yuvj420p", "yuv420p") if codec == "mjpeg" else ("yuv420p",)),
+            "unexpected chroma format or bit depth")
+    for i, frame in enumerate([v, *pictures], -1):
+        require((frame["width"], frame["height"]) == size and frame["pix_fmt"] == v["pix_fmt"],
+                f"unexpected geometry or format at frame {i}")
+
+
+def check_showinfo(log, size):
+    rows = re.findall(r"(?m)^\[Parsed_showinfo_\d+ [^\]]+\] n:\s*(\d+)\s+.*?fmt:(\w+).*?\bs:(\d+)x(\d+)", log)
+    actual = [(int(i), fmt, int(w), int(h)) for i, fmt, w, h in rows]
+    require(actual == [(i, "nv12", *size) for i in range(COUNT)], "raw frame order, count, format or size")
+
+
+def ffmpeg(hw=False):
+    opts = ["-noauto_conversion_filters"] if hw else []
+    return [RK if hw else CPU, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info",
+            "-n", "-xerror", "-abort_on", "empty_output", "-filter_threads", "1", "-threads:v", "2", *opts]
+
+
+def probe(path):
+    return [PROBE, "-v", "error", "-threads", "2", "-count_frames", "-select_streams", "v:0",
+            "-show_entries", "stream=codec_name,width,height,pix_fmt,nb_read_frames:frame=width,height,pix_fmt",
+            "-of", "json", str(path)]
+
+
+def raw_sink(path, filters):
+    return [*MAP, "-vf", filters + ",format=nv12,showinfo=checksum=0", "-fps_mode", "passthrough",
+            "-pix_fmt", "nv12", "-c:v", "rawvideo", "-threads:v", "1", "-f", "rawvideo", str(path)]
+
+
+def software_decode(path, codec, dest):
+    decoder = "libdav1d" if codec == "av1" else codec
+    # JPEG is full range. Preserve its numeric levels in NV12 instead of compressing to TV range.
+    filters = "scale=in_range=full:out_range=full" if codec == "mjpeg" else "null"
+    return ffmpeg() + ["-hwaccel", "none", "-c:v", decoder, "-i", str(path)] + raw_sink(dest, filters)
+
+
+def reference_scale(path, dest):
+    return ffmpeg() + RAW + ["-i", str(path)] + raw_sink(dest, "scale=320:180:flags=bilinear")
+
+
+def mpp_input(path, codec):
+    return ffmpeg(True) + PACE + ["-hwaccel", "rkmpp", "-hwaccel_output_format", "drm_prime",
+                                   "-c:v", codec + "_rkmpp", "-afbc", "off", "-deint", "0", "-i", str(path)]
+
+
+def encoder(codec, dest):
+    level = "95" if codec == "mjpeg" else "18"
+    opts = (["-chroma_fmt", "420"] if codec == "mjpeg" else
+            ["-rc_mode", "CQP", "-g", "8", "-qp_min_i", level, "-qp_max_i", level])
+    return ["-fps_mode", "passthrough", "-c:v", codec + "_rkmpp", "-qp_init", level, "-qp_min", level,
+            "-qp_max", level, *opts, "-f", codec, str(dest)]
+
+
+def software_jpeg(path, dest):
+    return ffmpeg() + RAW + ["-i", str(path), *MAP, "-vf", "scale=in_range=full:out_range=full,format=yuvj420p",
+                             "-fps_mode", "passthrough", "-c:v", "mjpeg", "-q:v", "2", "-threads:v", "1",
+                             "-f", "mjpeg", str(dest)]
+
+
+def plan(profile, folder):
+    require(profile in ("open", "turbo", "bsp"), "requires open, turbo or bsp profile")
+    source = folder / "marked.nv12"
+    matrix = {}
+    for c, name in {**VIDEO, "mjpeg": "software.mjpeg"}.items():
+        path = folder / name if c == "mjpeg" else SAMPLES / name
+        dest = folder / ("hw-" + c + ".nv12")
+        command = mpp_input(path, c) + raw_sink(dest, "hwdownload")
+        engine = "jpegd" if c == "mjpeg" else "dec"
+        matrix["decode-" + c] = (command, [engine], c + ".nv12", "jpeg-decode" if c == "mjpeg" else "exact")
+    for c in ("h264", "hevc", "mjpeg"):
+        dest = folder / ("encode." + c)
+        # Match software_jpeg's full-range test bytes. Untagged raw NV12 can
+        # trigger a second limited-to-full expansion in the RK3576 JPEG encoder.
+        input_range = ["-color_range", "pc"] if c == "mjpeg" else []
+        command = ffmpeg(True) + PACE + RAW + input_range + ["-i", str(source), *MAP] + encoder(c, dest)
+        matrix["encode-" + c] = (command, ["jpege" if c == "mjpeg" else "enc"], source.name,
+                                  "jpeg-encode" if c == "mjpeg" else "encode")
+    for core in (0, 1):
+        name = f"rga-scale-{core}"
+        # JPEGD is independent of the V4L2 decoder in the open profile.
+        command = mpp_input(folder / "software.mjpeg", "mjpeg")
+        filters = f"{RGA}:core=rga2_core{core},hwdownload"
+        command += raw_sink(folder / (name + ".nv12"), filters)
+        matrix[name] = (command, ["jpegd", "rga"], "scaled.nv12", "scale")
+    command = mpp_input(folder / "encode.h264", "h264") + [*MAP, "-vf", RGA] + encoder("hevc", folder / "chain.hevc")
+    matrix["h264-rga-hevc"] = (command, ["dec", "rga", "enc"], "scaled-h264.nv12", "transcode")
+    if profile == "open":
+        for k, (_, groups, _, _) in matrix.items():
+            if "dec" in groups:
+                matrix[k] = None
+    return matrix
+
+
+def board_profile(compatible, cmdline):
+    ids = set(compatible.split(b"\0"))
+    require(b"rockchip,rk3576" in ids and ids & {b"friendlyarm,nanopi-r76s", b"friendlyelec,nanopi-r76s"},
+            "NanoPi R76S required")
+    profiles = re.findall(r"(?:^|\s)r76s\.profile=(\S+)", cmdline)
+    require(len(profiles) == 1 and profiles[0] in ("open", "turbo", "bsp"), "open, turbo or bsp profile required")
+    return profiles[0]
+
+
+def devices():
+    # Both R76S kernels enable the system DMA-BUF heap. Never initialize
+    # RKMPP on a host without media devices and a usable frame allocator.
+    for path in ("/dev/mpp_service", "/dev/rga", "/dev/dma_heap/system"):
+        flags = os.R_OK if path == "/dev/dma_heap/system" else os.R_OK | os.W_OK
+        require(Path(path).is_char_device() and os.access(path, flags), f"missing or inaccessible {path}")
+
+
+def bindings(profile, root=Path("/sys/bus/platform/devices")):
+    bound = {}
+    for name, (address, kind, irq) in ENGINES.items():
+        if name == "dec" and profile == "open":
+            continue
+        matches = list(root.glob(address + ".*"))
+        require(len(matches) == 1, f"missing or ambiguous {name} at {address}")
+        device = matches[0]
+        node = device / "of_node"
+        require(("rockchip," + kind).encode() in (node / "compatible").read_bytes().split(b"\0"),
+                f"wrong device type for {name}")
+        require((node / "interrupts").read_bytes() == struct.pack(">III", 0, irq - 32, 4),
+                f"wrong DT interrupt for {name}")
+        driver = (device / "driver").resolve(strict=True)
+        require(driver.is_dir() and (device / "driver").is_symlink(), f"unbound {name}")
+        bound[name] = {"platform": device.name, "driver": driver.name, "gic": irq}
+    return bound
+
+
+def irq_map(profile):
+    counters = {name: values[2] for name, values in ENGINES.items()} | MMUS
+    if profile == "open":
+        del counters["dec"], counters["dec_mmu"]
+    return counters
+
+
+def read_irq(text, profile):
+    lines = text.splitlines()
+    require(lines and lines[0].split() == [f"CPU{i}" for i in range(8)], "expected eight online CPUs")
+    wanted = {i: name for name, i in irq_map(profile).items()}
+    counters = {}
+    for line in lines[1:]:
+        fields = line.split()
+        if len(fields) < 12 or not fields[9].startswith("GIC") or not fields[10].isdecimal():
+            continue
+        key = wanted.get(int(fields[10]))
+        if key:
+            require(key not in counters and all(f.isdecimal() for f in fields[1:9]), "invalid IRQ row " + key)
+            counters[key] = [int(x) for x in fields[1:9]]
+    missing = set(wanted.values()) - counters.keys()
+    require(not missing, "missing IRQ counters " + ",".join(sorted(missing)))
+    return counters
+
+
+def irq_delta(before, after, groups, record):
+    require(before.keys() == after.keys(), "IRQ set changed")
+    delta = {key: [b - a for a, b in zip(values, after[key])] for key, values in before.items()}
+    record["irq_delta_cpu0_7"] = delta
+    for key, values in delta.items():
+        require(len(values) == 8 and min(values) >= 0, f"counter reset on {key}")
+        require(not key.endswith("_mmu") or sum(values) == 0, "IOMMU interrupt on " + key)
+    for group in groups:
+        require(sum(sum(delta[k]) for k in GROUPS[group]) > 0, f"no {group} interrupts")
+
+
+RGA_LIB = Path("/usr/local/lib/librga.so.2")
+RGA_LIB_SHA = "e150bda757fb5e8a649c429ec7cabaf851aa2a3be554ed494d5519e8790d943b"
+
+
+def rga_info(fd, size, mask):
+    # Linux arm64, drmrga.h rga_info_t from the pinned librga 1.10.6_[3].
+    # Zero initialize the entire record, including all optional features.
+    import ctypes as ct
+    require(fd >= 3 and mask in (4, 8) and size in (SIZE, SMALL), "invalid RGA2 request")
+    w, h = size
+    info = (ct.c_uint64 * 88)()  # 704 bytes, naturally aligned
+    struct.pack_into("<i", info, 0, fd)
+    struct.pack_into("<7i", info, 32, 0, 0, w, h, w, h, 0x0a00)  # rect, NV12
+    struct.pack_into("<i", info, 84, 1)  # mmuFlag
+    struct.pack_into("<i", info, 112, 0x5017)  # RGA_BLIT_SYNC
+    struct.pack_into("<3i", info, 180, -1, -1, mask)  # in/out fence, core
+    return info
+
+
+def rga_blit(folder, mask):
+    # The parent monitors this child and its DMA-BUF fds exactly like FFmpeg.
+    import contextlib
+    import ctypes as ct
+    import fcntl
+    import mmap
+    require(os.uname().machine == "aarch64" and sys.byteorder == "little" and ct.sizeof(ct.c_void_p) == 8,
+            "unsupported RGA ABI")
+    require(mask in (4, 8) and sha(RGA_LIB.read_bytes()) == RGA_LIB_SHA, "unknown RGA mask or library")
+    devices()
+    data = frames((folder / "hw-mjpeg.nv12").read_bytes())
+    lib = ct.CDLL(str(RGA_LIB))
+    blit = lib.c_RkRgaBlit
+    blit.argtypes = [ct.c_void_p] * 3
+    blit.restype = ct.c_int
+    with contextlib.ExitStack() as stack:
+        heap = os.open("/dev/dma_heap/system", os.O_RDWR | os.O_CLOEXEC)
+        stack.callback(os.close, heap)
+
+        def allocate(size):
+            length = size[0]*size[1]*3//2
+            # Linux dma-heap.h DMA_HEAP_IOCTL_ALLOC, and dma-buf.h DMA_BUF_IOCTL_SYNC.
+            arg = struct.pack("<QIIQ", length, 0, os.O_RDWR | os.O_CLOEXEC, 0)
+            fd = struct.unpack("<QIIQ", fcntl.ioctl(heap, 0xc0184800, arg))[1]
+            require(fd >= 3, "DMA heap returned an invalid fd")
+            stack.callback(os.close, fd)
+            return fd, stack.enter_context(mmap.mmap(fd, length, flags=mmap.MAP_SHARED))
+
+        @contextlib.contextmanager
+        def access(fd, mode):
+            fcntl.ioctl(fd, 0x40086200, struct.pack("<Q", mode))  # START
+            try:
+                yield
+            finally:
+                fcntl.ioctl(fd, 0x40086200, struct.pack("<Q", mode | 4))  # END
+
+        srcfd, src = allocate(SIZE)
+        dstfd, dst = allocate(SMALL)
+        with (folder / f"rga-direct-{mask}.nv12").open("xb") as out:
+            for frame in data:
+                with access(srcfd, 2):  # WRITE
+                    src[:] = frame
+                require(blit(rga_info(srcfd, SIZE, mask), rga_info(dstfd, SMALL, mask), None) == 0,
+                        "RGA2 synchronous blit failed")
+                with access(dstfd, 1):  # READ
+                    require(out.write(dst) == len(dst), "short RGA write")
+                time.sleep(0.016)  # sample fds at least once, no throughput claim
+
+
+def rga_direct(run, folder, rows, iteration):
+    # Jellyfin's filter may widen the mask to both RGA2-Pro engines. Keep
+    # both JPEGD->RGA tests, then select each core directly on the same pixels.
+    direct = iteration["rga_direct"] = {}
+    ffmpeg_paths = iteration["rga_ffmpeg_observed"] = []
+    for core, mask in enumerate((4, 8)):
+        name = f"rga-scale-{core}"
+        ffmpeg = rows[name]
+        lines = [key for key in GROUPS["rga"] if sum(ffmpeg["irq_delta_cpu0_7"][key])]
+        require(len(lines) == 1, "ambiguous FFmpeg RGA IRQ attribution")
+        ffmpeg_paths.append(lines[0])
+        row = direct[name] = {"status": "failed", "core_mask": mask, "librga_sha256": RGA_LIB_SHA}
+        code = ("import runpy,sys,pathlib; "
+                "runpy.run_path(sys.argv[1])['rga_blit'](pathlib.Path(sys.argv[2]),int(sys.argv[3]))")
+        run(["/usr/bin/python3", "-IB", "-c", code, str(Path(__file__).resolve()), str(folder), str(mask)],
+            ["rga"], row)
+        data = (folder / f"rga-direct-{mask}.nv12").read_bytes()
+        compare((folder / "scaled.nv12").read_bytes(), data, SMALL, "scale", row)
+        require(len(row["frames"]) == COUNT and row["frames"] == ffmpeg["frames"],
+                "RGA2 direct pixels differ from JPEGD->RGA")
+        require(sum(sum(row["irq_delta_cpu0_7"][k]) for k in GROUPS["rga"]) == COUNT,
+                "expected one RGA interrupt per direct frame")
+        row["status"] = "passed"
+    return rga_pair(direct)
+
+
+def rga_pair(rows):
+    # Kernel scheduler IDs follow probe order, which can differ from register order.
+    paths = []
+    for core in (0, 1):
+        row = rows[f"rga-scale-{core}"]
+        used = [line for line in GROUPS["rga"] if sum(row["irq_delta_cpu0_7"][line])]
+        require(len(used) == 1, "ambiguous RGA IRQ attribution, stop other media workloads")
+        paths.append(used[0])
+    require(len(set(paths)) == 2, "both scheduler targets used the same RGA engine")
+    for a, b in zip(rows["rga-scale-0"]["frames"], rows["rga-scale-1"]["frames"]):
+        require(a["sha256"] == b["sha256"], f'RGA cores disagree at frame {a["index"]}')
+    return paths
+
+
+def dma_fdinfo(info):
+    fields = dict(re.findall(r"(?m)^(\w+):[ \t]+([^\r\n]+)$", info))
+    if not fields.get("exp_name") or not all(fields.get(k, "").isdecimal() for k in ("ino", "size")):
+        return None
+    return int(fields["ino"]), int(fields["size"]), fields["exp_name"]
+
+
+def observe_fds(procdir, capture):
+    buffers = {}
+    try:
+        for fd in (procdir / "fd").iterdir():
+            try:
+                target = os.readlink(fd)
+                if target in ("/dev/mpp_service", "/dev/rga"):
+                    capture["devices"].add(target)
+                if "dmabuf" not in target.lower():
+                    continue
+                info = dma_fdinfo((procdir / "fdinfo" / fd.name).read_text(errors="replace"))
+                if info:
+                    ino, size, exporter = info
+                    buffers[ino] = size
+                    capture["exporters"].add(exporter)
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # child closed a frame between the two procfs reads
+    except (FileNotFoundError, ProcessLookupError):
+        return
+    sizes = sorted(buffers.values(), reverse=True)
+    for key, threshold in (("input", 640*360*3//2), ("output", 320*180*3//2)):
+        capture[key] = max(capture[key], sum(n >= threshold for n in sizes))
+    capture["peak_size"] = max([capture["peak_size"], *sizes])
+
+
+def evidence(capture, groups):
+    if "rga" in groups:
+        require("/dev/rga" in capture["devices"], "missing RGA device fd")
+        require(capture["output"] >= 2, "missing simultaneous frame-sized DMA-BUFs")
+    if any(group != "rga" for group in groups):
+        require("/dev/mpp_service" in capture["devices"], "missing MPP service fd")
+    require(capture["input"] > 0 and capture["exporters"], "missing full-size DMA-BUF fdinfo")
+
+
+def temperature(values, sensors, limit):
+    require(values.keys() == sensors and len(values) == 6, "TSADC sensor set changed")
+    require(max(values.values()) < limit, f"thermal cutoff at {max(values.values())} C")
+    return max(values.values())
+
+
+def journal(cursor=None):
+    options = ["-n", "1", "--show-cursor"] if cursor is None else ["--after-cursor", cursor, "-p", "warning"]
+    log = sp.check_output(["/usr/bin/journalctl", "-k", "-b", "--no-pager", "-o", "cat", *options],
+                          timeout=10, text=True, errors="replace", env=ENV)
+    if cursor is None:
+        match = re.search(r"(?m)^-- cursor: (\S+)$", log)
+        require(match, "kernel journal cursor unavailable")
+        return match[1]
+    return sum(bool(re.search(r"(?i)\bBUG:|\bOops:|iommu|mpp_|rkv(?:dec|enc)|\brga|vdpu|vepu|jpeg[de]"
+                              r"|27[ab]\d{5}|279[1-3]\w{4}", row)) for row in log.splitlines())
+
+
+class Guard:
+    def __init__(self, report):
+        self.report = report
+        self.rules = runpy.run_path("/usr/local/sbin/r76s-bench")
+        self.sensors = set(self.rules["temperatures"]())
+        self.profile = report["profile"]
+        report["taint_before"] = int(Path("/proc/sys/kernel/tainted").read_text())
+        report["thermal_cutoff_c"] = self.rules["LIMIT"]
+        report["irq_start"] = self.irq()
+        self.cursor = journal()
+        self.check()
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            signal.signal(sig, self.rules["cancel"])
+
+    def irq(self):
+        return read_irq(Path("/proc/interrupts").read_text(), self.profile)
+
+    def check(self):
+        peak = temperature(self.rules["temperatures"](), self.sensors, self.rules["LIMIT"])
+        self.report["peak_c"] = max(peak, self.report.get("peak_c", peak))
+        taint = int(Path("/proc/sys/kernel/tainted").read_text())
+        self.report["taint_after"] = taint
+        require(taint == self.report["taint_before"], "kernel taint changed")
+
+    def health(self):
+        self.check()
+        warnings = journal(self.cursor)
+        self.report["new_media_kernel_warnings"] = warnings
+        require(not warnings, "new kernel media, IOMMU or crash warnings")
+
+    def run(self, args, groups=(), record=None):
+        self.check()
+        capture = {"devices": set(), "exporters": set(), "input": 0, "output": 0, "peak_size": 0}
+        if groups:
+            devices()
+            before = self.irq()
+        with tempfile.TemporaryFile(dir="/run") as out, tempfile.TemporaryFile(dir="/run") as err:
+            start = time.monotonic()
+            p = sp.Popen(args, stdin=sp.DEVNULL, stdout=out, stderr=err, start_new_session=True, env=ENV)
+            try:
+                next_sensor = start
+                while p.poll() is None:
+                    now = time.monotonic()
+                    require(now - start < 30, f"{Path(args[0]).name} timed out")
+                    if now >= next_sensor:
+                        self.check()
+                        next_sensor = now + 0.2
+                    if groups:
+                        observe_fds(Path("/proc") / str(p.pid), capture)
+                    try:
+                        p.wait(0.012 if groups else 0.2)
+                    except sp.TimeoutExpired:
+                        pass
+            finally:
+                self.rules["stop"](p)
+                if groups:
+                    record["exit"] = p.returncode
+                    record["fds"] = {k: sorted(v) if isinstance(v, set) else v for k, v in capture.items()}
+                    record["irq_end"] = self.irq()
+            out.seek(0)
+            err.seek(0)
+            log = err.read().decode(errors="replace")
+            if groups:
+                self.health()
+            require(p.returncode == 0, f"{Path(args[0]).name} exit {p.returncode} " + log[-800:])
+            if groups:
+                irq_delta(before, record["irq_end"], groups, record)
+                evidence(capture, groups)
+            return out.read(), log
+
+
+def raw_output(run, command, size, groups=(), record=None):
+    _, log = run(command, groups, record)
+    check_showinfo(log, size)
+    data = Path(command[-1]).read_bytes()
+    frames(data, size)
+    return data
+
+
+def independent(run, src, codec, size, dest, record):
+    require(0 < src.stat().st_size <= 16*1024*1024, "empty or oversized compressed sample")
+    record["bitstream_sha256"] = sha(src.read_bytes())
+    data, errors = run(probe(src))
+    require(not errors.strip(), "ffprobe reported bitstream errors")
+    parsed = json.loads(data)
+    check_stream(parsed, codec, size)
+    record["stream"] = parsed["streams"][0]
+    return raw_output(run, software_decode(src, codec, dest), size)
+
+
+def prepare(run, folder, references, profile):
+    for codec, name in VIDEO.items():
+        if codec != "h264" and profile == "open":
+            continue
+        row = references[codec] = {}
+        data = independent(run, SAMPLES / name, codec, SIZE, folder / (codec + ".nv12"), row)
+        require(len(set(map(sha, frames(data)))) == COUNT, "frozen or duplicated software reference")
+        row["nv12_sha256"] = sha(data)
+    source = folder / "marked.nv12"
+    source.write_bytes(stamped((folder / "h264.nv12").read_bytes()))
+    references["marked_sha256"] = sha(source.read_bytes())
+    jpeg = folder / "software.mjpeg"
+    run(software_jpeg(source, jpeg))
+    references["mjpeg"] = {}
+    data = independent(run, jpeg, "mjpeg", SIZE, folder / "mjpeg.nv12", references["mjpeg"])
+    compare(source.read_bytes(), data, SIZE, "jpeg-encode", references["mjpeg"])
+    raw_output(run, reference_scale(folder / "mjpeg.nv12", folder / "scaled.nv12"), SMALL)
+
+
+def verify_case(run, folder, case, record):
+    command, groups, expected, mode = case
+    size = SMALL if "rga" in groups else SIZE
+    dest = Path(command[-1])
+    record.update(engines=groups, command=[str(arg).replace(str(folder), "$TMP") for arg in command])
+    if mode == "transcode":
+        # Include the H.264 encoder's loss in the input to both scaler paths.
+        raw_output(run, reference_scale(folder / "encode.h264.nv12", folder / expected), size)
+    if dest.suffix == ".nv12":
+        data = raw_output(run, command, size, groups, record)
+    else:
+        run(command, groups, record)
+        data = independent(run, dest, dest.suffix[1:], size, folder / (dest.name + ".nv12"), record)
+    compare((folder / expected).read_bytes(), data, size, mode, record)
+
+
+def verify(report, rounds):
+    require(os.geteuid() == 0, "run as root")
+    profile = board_profile(Path("/proc/device-tree/compatible").read_bytes(), Path("/proc/cmdline").read_text())
+    devices()
+    report.update(profile=profile, drivers=bindings(profile), irq_gic=irq_map(profile))
+    require(not os.path.samefile(CPU, RK), "independent Debian FFmpeg required")
+    require(shutil.disk_usage("/run").free >= 128*1024**2, "need at least 128 MiB free in /run")
+    report["tools"] = {}
+    for name in (CPU, PROBE, RK):
+        version = sp.check_output([name, "-version"], env=ENV, timeout=10, text=True)
+        report["tools"][name] = {"version": version.splitlines()[0], "sha256": sha(Path(name).read_bytes())}
+    guard = Guard(report)
+    try:
+        for _ in range(rounds):
+            with tempfile.TemporaryDirectory(prefix="r76s-mpp.", dir="/run") as tmp:
+                folder = Path(tmp)
+                cases = plan(profile, folder)
+                rows = {name: {"status": "pending" if case else "skipped-v4l2-owner"} for name, case in cases.items()}
+                iteration = {"references": {}, "matrix": rows}
+                report["rounds"].append(iteration)
+                prepare(guard.run, folder, iteration["references"], profile)
+                for name, case in cases.items():
+                    if case:
+                        rows[name]["status"] = "failed"
+                        verify_case(guard.run, folder, case, rows[name])
+                        if name == "rga-scale-1":
+                            iteration["rga_scheduler_0_1"] = rga_direct(guard.run, folder, rows, iteration)
+                        rows[name]["status"] = "passed"
+    finally:
+        guard.health()
+        irq_delta(report["irq_start"], guard.irq(), [], report)
+    report["status"] = "passed"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True, help="new JSON report, never overwrite")
+    parser.add_argument("--rounds", type=int, choices=range(1, 9), default=1)
+    args = parser.parse_args()
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    report = {"schema": 1, "kernel": os.uname().release, "status": "failed", "requested_rounds": args.rounds,
+              "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+              "psnr_min_yuv_db": LIMITS, "counter_max_error": 20, "rounds": []}
+    with args.out.open("x") as output:
+        try:
+            verify(report, args.rounds)
+        except (OSError, ValueError, KeyError, TypeError, sp.SubprocessError, KeyboardInterrupt) as exc:
+            report["error"] = str(exc) or type(exc).__name__
+            print("Stopped:", report["error"], file=sys.stderr)
+        finally:
+            json.dump(report, output, indent=2, allow_nan=False)
+            output.write("\n")
+    if report["status"] != "passed":
+        return 1
+    counts = [row["status"] for iteration in report["rounds"] for row in iteration["matrix"].values()]
+    print(report["profile"], counts.count("passed"), "passed,", counts.count("skipped-v4l2-owner"),
+          "skipped (V4L2 owns video decode), peak", report["peak_c"], "C")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except OSError as err:
+        raise SystemExit(str(err))

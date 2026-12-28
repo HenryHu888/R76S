@@ -1,0 +1,293 @@
+#!/usr/bin/python3
+"""Compare the same verified 8-worker CPU workload across R76S boot profiles."""
+import argparse
+import contextlib
+import ctypes
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import signal
+import statistics
+import struct
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+ZONES = Path("/sys/class/thermal")
+CPUFREQ = Path("/sys/devices/system/cpu/cpufreq")
+METHOD = "matrixprod"
+LIMIT = 85.0
+PMUS = Path("/sys/bus/event_source/devices")
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+def read(p):
+    return Path(p).read_text().rstrip("\0\n")
+
+def parse_score(log):
+    line = re.search(r"(?m)^.*?metrc:\s+\[\s*\d+\]\s+cpu\s+(\d+)\s+([\d.]+)\s+"
+                     r"[\d.]+\s+[\d.]+\s+([\d.]+)\s+[\d.]+\s*$",log)
+    require(line and "metrics untrustworthy: 0" in log and "failed: 0" in log
+            and "successful run completed" in log, "stress-ng did not return verified metrics")
+    ops, elapsed, score = int(line[1]),float(line[2]),float(line[3])
+    require(ops > 0 and elapsed > 0 and score > 0, "no measured throughput")
+    return ops, elapsed, score
+
+TSADC=runpy.run_path(str(Path(__file__).resolve().with_name("r76s-monitor")))["temperatures"]
+KERNEL=os.uname().release
+
+def temperatures():
+    return {name:value/1000 for name,value in TSADC(ZONES,KERNEL).items()}
+
+def stop(p):
+    if p.poll() is None:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(p.pid,signal.SIGTERM)
+        try:
+            p.wait(5)
+        except sp.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(p.pid,signal.SIGKILL)
+            p.wait()
+
+def cancel(signum, frame):
+    raise InterruptedError(f"interrupted by signal {signum}")
+
+def pmu_types():
+    result={}
+    for model,cpus,start in (("a53","0-3",0),("a72","4-7",4)):
+        pmu=PMUS/("armv8_cortex_"+model)
+        require(read(pmu/"cpus")==cpus, f"unexpected PMU affinity for {model}")
+        require(re.fullmatch("event=0x0*11", read(pmu/"events/cpu_cycles")),
+                f"CPU_CYCLES event missing for {model}")
+        kind=int(read(pmu/"type"))
+        require(0<kind<2**31, "invalid PMU type")
+        result.update({cpu:kind for cpu in range(start,start+4)})
+    require(len(set(result.values()))==2,"expected two independent ARM CPU PMUs")
+    return result
+
+def cycle_fd(cpu,kind):
+    # Linux aarch64 perf_event_open. The first 64 bytes of perf_event_attr
+    # are PERF_ATTR_SIZE_VER0. Count PMUv3 CPU_CYCLES on this core, without
+    # sampling, collecting addresses, or attaching to particular processes.
+    require(os.uname().machine=="aarch64" and 0<=cpu<8,"ARM64 core required")
+    attr=ctypes.create_string_buffer(struct.pack("=II7Q",kind,64,0x11,0,0,3,0,0,0),64)
+    call=ctypes.CDLL(None,use_errno=True).syscall
+    call.restype=ctypes.c_long
+    call.argtypes=(ctypes.c_long,ctypes.c_void_p,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_ulong)
+    # pid=-1, cpu=cpu, group=-1, PERF_FLAG_FD_CLOEXEC, read enabled + running time.
+    fd=call(241,attr,-1,cpu,-1,8)
+    if fd<0:
+        code=ctypes.get_errno()
+        raise OSError(code,f"CPU {cpu} PMU: {os.strerror(code)}")
+    return fd
+
+def cycle_read(fds):
+    result={}
+    for cpu,fd in fds.items():
+        data=os.read(fd,24)
+        require(len(data)==24,"short CPU counter read")
+        result[cpu]=struct.unpack("=QQQ",data)
+    for line in read("/proc/stat").splitlines():
+        fields=line.split()
+        if fields and re.fullmatch("cpu[0-7]",fields[0]):
+            cpu=int(fields[0][3:])
+            if cpu not in fds:
+                continue
+            # user, nice, system, idle, iowait, irq, softirq, steal.
+            # Do not add guest time a second time.
+            ticks=list(map(int,fields[1:9]))
+            require(len(ticks)==8,"short CPU stat record")
+            result[cpu]+=(sum(ticks),ticks[3]+ticks[4])
+    require(all(len(item)==5 for item in result.values()),"CPU went offline")
+    return result
+
+def cycle_delta(a,b):
+    cycles,enabled,running,ticks,idle=(y-x for x,y in zip(a,b,strict=True))
+    require(cycles>0 and 0<running<=enabled and running>=0.99*enabled,
+            "invalid PMU delta or less than 99% counter coverage")
+    require(0<=idle<=ticks and ticks>0, "invalid CPU activity delta")
+    return dict(cycles=cycles,enabled_ns=enabled,running_ns=running,
+                busy_pct=round(100*(ticks-idle)/ticks,2),
+                coverage_pct=round(100*running/enabled,3),
+                mcycles_per_s=round(cycles*1000/running,2))
+
+def record_ddr(driver,fd,measurements):
+    start=time.monotonic_ns()
+    group=driver["read"](fd)
+    end=time.monotonic_ns()
+    require(end-start<50_000_000,"DDR group read took longer than 50 ms")
+    measurements.append(((start+end)//2,group))
+
+def finish_ddr(result,driver,identity,measurements,start):
+    require(driver["selected"]()==identity,"DDR PMU moved to a different CPU")
+    samples=result["samples"]
+    require(len(measurements)==len(samples) and 0<=start<len(samples)-1,"incomplete DDR trace")
+    def interval(i,j):
+        then,before=measurements[i]
+        now,after=measurements[j]
+        return driver["summarize"](before,after,now-then)
+    total=interval(start,-1)
+    traffic=[total[ch]["read_bytes"]+total[ch]["write_bytes"] for ch in ("channel0","channel1")]
+    require(min(traffic)>0,"did not see both memory channels in the measured half")
+    result["ddr_second_half"]=total
+    for i in range(1,len(samples)):
+        samples[i]["ddr"]=interval(i-1,i)
+
+def run(seconds,cycles=False,ddr=False):
+    require(os.geteuid()==0,"run as root")
+    ids=Path("/proc/device-tree/compatible").read_bytes().split(b"\0")
+    require(b"rockchip,rk3576" in ids and any(v in ids for v in (
+        b"friendlyarm,nanopi-r76s",b"friendlyelec,nanopi-r76s")),"R76S hardware required")
+    profile=re.search(r"\br76s\.profile=(turbo|stock|open|bsp)\b", read("/proc/cmdline"))
+    require(profile and os.sched_getaffinity(0)==set(range(8)),"need full 8-core R76S affinity and profile")
+    require(30<=seconds<=1800,"duration must be 30 to 1800 seconds")
+    policies=sorted(CPUFREQ.glob("policy*"))
+    require(len(policies)==2,"need both CPU policies")
+    clocks={}
+    for p in policies:
+        src = "cpuinfo_cur_freq" if (p/"cpuinfo_cur_freq").is_file() else "scaling_cur_freq"
+        clocks[p.name]=dict(cpus=read(p/"related_cpus"), governor=read(p/"scaling_governor"),
+                            max_khz=int(read(p/"cpuinfo_max_freq")), source=src,
+                            start_limit_khz=int(read(p/"scaling_max_freq")))
+        require(0<clocks[p.name]["start_limit_khz"]<=clocks[p.name]["max_khz"],"invalid CPU policy limit")
+    baseline=temperatures()
+    require(max(baseline.values()) < LIMIT, "already at thermal cutoff")
+    env=dict(os.environ,LANG="C",LC_ALL="C")
+    version=sp.check_output(["stress-ng","--version"],env=env,text=True,stderr=sp.STDOUT).splitlines()[0]
+    started=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    workload=["stress-ng","--cpu","8","--cpu-method",METHOD,"--timeout",f"{seconds}s",
+              "--verify","--metrics-brief"]
+    signal.signal(signal.SIGHUP,cancel)
+    signal.signal(signal.SIGTERM,cancel)
+    samples=[]
+    with contextlib.ExitStack() as stack, tempfile.TemporaryFile(mode="w+") as f:
+        fds={}
+        if ddr:
+            driver=runpy.run_path(str(Path(__file__).resolve().with_name("r76s-ddr")))
+            identity=driver["selected"]()
+            ddr_fd=stack.enter_context(driver["measurement_group"](*identity))
+            measurements=[]
+        if cycles:
+            for cpu,kind in pmu_types().items():
+                fds[cpu]=cycle_fd(cpu,kind)
+                stack.callback(os.close,fds[cpu])
+            snapshots=[]
+        begin=time.monotonic()
+        p=sp.Popen(workload, stdin=sp.DEVNULL, stdout=f,stderr=sp.STDOUT,env=env,start_new_session=True)
+        try:
+            while p.poll() is None:
+                t=temperatures()
+                elapsed=round(time.monotonic()-begin,2)
+                require(t.keys()==baseline.keys(),"lost a thermal sensor")
+                require(max(t.values())<LIMIT, f"thermal cutoff at {max(t.values())} C")
+                require(elapsed<seconds+60,"workload stalled")
+                khz={q.name:int(read(q/clocks[q.name]["source"])) for q in policies}
+                require(min(khz.values())>0,"invalid frequency reading")
+                if len(samples)%10==0:
+                    print(f"{elapsed:6.1f}s   peak {max(t.values()):4.1f} C   {khz} kHz",file=sys.stderr)
+                limits={q.name:int(read(q/"scaling_max_freq")) for q in policies}
+                require(all(0<v<=clocks[k]["max_khz"] for k,v in limits.items()),"invalid policy readback")
+                samples.append(dict(seconds=elapsed, celsius=t, khz=khz,limit_khz=limits))
+                if ddr:
+                    record_ddr(driver,ddr_fd,measurements)
+                if cycles:
+                    snapshots.append(cycle_read(fds))
+                time.sleep(1)
+        finally:
+            stop(p)
+        f.seek(0)
+        log=f.read()
+        require(p.returncode==0,log[-500:])
+    ops,elapsed,rate=parse_score(log)
+    require(elapsed>=0.9*seconds and len(samples)>=seconds/2,"incomplete sampling")
+    for name,clock in clocks.items():
+        active=[s["khz"][name] for s in samples if s["seconds"]>=seconds/2]
+        clock["second_half_mean_khz"]=round(statistics.fmean(active))
+        clock["lowest_limit_khz"]=min(s["limit_khz"][name] for s in samples)
+        clock["second_half_at_start_limit_pct"]=round(100*sum(v>=0.995*clock["start_limit_khz"] for v in active)/len(active),1)
+        clock["second_half_at_max_pct"]=round(100*sum(v>=0.995*clock["max_khz"] for v in active)/len(active),1)
+    result=dict(schema=1,started_utc=started,profile=profile[1],kernel=os.uname().release,
+        stress_ng=version,workers=8,method=METHOD,duration_s=seconds,operations=ops,
+        real_s=elapsed,ops_per_s=rate,initial_peak_c=max(baseline.values()),
+        peak_c=max(max(s["celsius"].values()) for s in samples),policies=clocks,samples=samples)
+    if cycles or ddr:
+        start=next((i for i,s in enumerate(samples) if s["seconds"]>=seconds/2),None)
+        require(start is not None and samples[-1]["seconds"]-samples[start]["seconds"]>=seconds*0.35,
+                "insufficient PMU sampling duration")
+    if ddr:
+        finish_ddr(result,driver,identity,measurements,start)
+    if cycles:
+        result["pmu_second_half"]={str(cpu):cycle_delta(snapshots[start][cpu],snapshots[-1][cpu])
+                                   for cpu in fds}
+        for i in range(1,len(samples)):
+            samples[i]["pmu"]={str(cpu):cycle_delta(snapshots[i-1][cpu],snapshots[i][cpu])
+                               for cpu in fds}
+    return result
+
+def show(r):
+    print(f"{r['profile']}  {r['kernel']}  {r['ops_per_s']:.2f} ops/s   "
+          f"start {r['initial_peak_c']:.1f} C  peak {r['peak_c']:.1f} C")
+    for name,p in r["policies"].items():
+        print(f"  {name} CPUs {p['cpus']}   {p['governor']}   second half mean "
+              f"{p['second_half_mean_khz']/1000:.1f} MHz   near max {p['second_half_at_max_pct']}%")
+        if "start_limit_khz" in p:
+            print(f"  {name} initial cap {p['start_limit_khz']/1000:.1f} MHz, lowest cap {p['lowest_limit_khz']/1000:.1f} MHz, "
+                  f"near initial cap {p['second_half_at_start_limit_pct']}%")
+    if "ddr_second_half" in r:
+        ddr=r["ddr_second_half"]
+        print("  DDR whole-board traffic in second half, MiB/s: "+
+              "  ".join(f"{k} {ddr[k]['sum_MiB_s']:.2f}" for k in ("channel0","channel1","combined")))
+    for cpu,c in r.get("pmu_second_half",{}).items():
+        print(f"  CPU{cpu} PMU {c['mcycles_per_s']:.1f} Mcycles/s   busy {c['busy_pct']:.1f}%"
+              f"   coverage {c['coverage_pct']:.2f}%")
+
+def compare(a,b):
+    for key in ("schema","stress_ng","duration_s","workers","method"):
+        require(a[key]==b[key],f"incompatible {key}")
+    require(a["schema"]==1 and a["workers"]==8 and a["method"]==METHOD,"unexpected measurement")
+    require(("pmu_second_half" in a)==("pmu_second_half" in b),"use the same --cycles option for both runs")
+    require(("ddr_second_half" in a)==("ddr_second_half" in b),"use the same --ddr option for both runs")
+    require({n:p["cpus"] for n,p in a["policies"].items()}==
+            {n:p["cpus"] for n,p in b["policies"].items()},"different CPU topology")
+    require(a["ops_per_s"]>0 and b["ops_per_s"]>0, "invalid rates")
+    show(a)
+    show(b)
+    print(f"Throughput change {(b['ops_per_s']/a['ops_per_s']-1)*100:+.2f}%   "
+          f"peak temperature difference {b['peak_c']-a['peak_c']:+.1f} C")
+    if abs(a["initial_peak_c"]-b["initial_peak_c"])>3:
+        print("Initial temperatures differ by over 3 C. Cool down and repeat.")
+    if a["kernel"]!=b["kernel"]:
+        print("Kernel versions differ. The results include changes beyond CPU policy.")
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    mode=p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--run",type=int,metavar="SECONDS",help="on-board load, 30..1800 s, stop at 85 C")
+    mode.add_argument("--compare",nargs=2,metavar=("BASE.json","NEW.json"))
+    p.add_argument("--out",type=Path,help="new output file, required with --run")
+    p.add_argument("--cycles",action="store_true",help="also count per-core ARM PMU cycles during --run")
+    p.add_argument("--ddr",action="store_true",help="record both DDRMON channels alongside the CPU workload")
+    a=p.parse_args()
+    if a.compare:
+        require(not a.out and not a.cycles and not a.ddr, "--out, --cycles and --ddr only apply to --run")
+        compare(*[json.loads(read(f)) for f in a.compare])
+    else:
+        require(a.out and a.out.parent.is_dir() and not a.out.exists(),"choose a new file with --out")
+        result=run(a.run,a.cycles,a.ddr)
+        with a.out.open("x") as stream:
+            json.dump(result,stream,indent=2)
+            stream.write("\n")
+        show(result)
+
+if __name__=="__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, sp.CalledProcessError) as err:
+        raise SystemExit(f"Stopped: {err}")

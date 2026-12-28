@@ -1,0 +1,15 @@
+[Unit]
+Description=NanoPi R76S physical Ethernet ports
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service systemd-udev-trigger.service systemd-sysctl.service nftables.service
+Before=networking.service network.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/r76s/ports
+RemainAfterExit=yes
+TimeoutStartSec=45
+
+[Install]
+WantedBy=networking.service

@@ -1,0 +1,107 @@
+#!/usr/bin/perl
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Local PVE guest pinning, using the pmxcfs config lock. Never starts or stops a guest.
+use strict;
+use warnings;
+use Getopt::Long qw(GetOptionsFromArray);
+use PVE::Cluster;
+use PVE::CpuSet;
+use PVE::LXC;
+use PVE::LXC::Config;
+use PVE::QemuServer;
+use PVE::QemuConfig;
+
+my $key = 'lxc.cgroup2.cpuset.cpus';
+
+sub parse_pin {
+    my ($arg, $available) = @_;
+    return (undef,0) if $arg eq 'clear';
+    $arg='4-7' if $arg eq 'big';
+    $arg='0-3' if $arg eq 'little';
+    die "Use big, little, clear or a CPU list within 0-7\n"
+        unless $arg =~ /\A[0-7](?:-[0-7])?(?:,[0-7](?:-[0-7])?)*\z/;
+    my ($count,$set)=PVE::CpuSet::parse_cpuset($arg);
+    die "Duplicate or overlapping CPU selections\n" unless $count == scalar keys %$set;
+    die "CPU $_ is outside the allowed set\n" for grep { !$available->{$_} } keys %$set;
+    return (PVE::CpuSet->new($set)->short_string(), $count);
+}
+sub effective_mask {
+    open(my $file, '<', '/proc/self/status') or die "read allowed CPUs: $!\n";
+    while (<$file>) {
+        if (/^Cpus_allowed_list:\s*([0-9,-]+)/) {
+            my (undef,$set)=PVE::CpuSet::parse_cpuset($1);
+            return $set;
+        }
+    }
+    die "Missing current CPU allowance\n";
+}
+sub field {
+    my ($type,$conf)=@_;
+    return $conf->{affinity} if $type eq 'vm';
+    my @list=@{$conf->{lxc}//[]};
+    die "Legacy cpuset configuration requires manual review\n"
+        if grep { $_->[0] eq 'lxc.cgroup.cpuset.cpus' } @list;
+    my @vals=map { $_->[1] } grep { $_->[0] eq $key } @list;
+    die "Multiple cpuset entries require manual review\n" if @vals>1;
+    return $vals[0];
+}
+sub edit {
+    my ($type,$conf,$set,$n)=@_;
+    die "Cannot change a template\n" if $conf->{template};
+    die "Pending guest changes must be resolved first\n" if keys %{$conf->{pending}//{}};
+    die "Guest is locked\n" if $conf->{lock};
+    my $before=field($type,$conf);
+    if ($type eq 'vm') {
+        if (defined($set)) { $conf->{affinity}=$set; }
+        else { delete $conf->{affinity}; }
+    } elsif ($type eq 'ct') {
+        die "CT has $conf->{cores} cores configured. Select the same number or adjust cores with pct first.\n"
+            if defined($set) && $conf->{cores} && $conf->{cores}!=$n;
+        my @other=grep { $_->[0] ne $key } @{$conf->{lxc}//[]};
+        push @other,[$key,$set] if defined $set;
+        if (@other) { $conf->{lxc}=\@other; }
+        else { delete $conf->{lxc}; }
+    } else {
+        die "Expected vm or ct\n";
+    }
+    return $before;
+}
+sub main {
+    my @args=@_;
+    my $apply=0;
+    my $help=0;
+    my $usage="r76s-guest-pin [--apply] vm|ct ID big|little|4-5,7|clear\n".
+              "Preview by default. Apply only to a stopped local guest.\n";
+    GetOptionsFromArray(\@args,'apply'=>\$apply,'help'=>\$help) or die $usage;
+    if ($help) { print $usage; return; }
+    die $usage unless @args==3 && $args[0]=~/\A(?:vm|ct)\z/ &&
+        $args[1]=~/\A[1-9][0-9]{2,8}\z/;
+    die "Run locally as root\n" unless $>==0;
+    my ($kind,$vmid,$cpus)=@args;
+    my ($set,$count)=parse_pin($cpus,effective_mask());
+    my $class=($kind eq 'ct') ? 'PVE::LXC::Config' : 'PVE::QemuConfig';
+    PVE::Cluster::cfs_update();
+    $class->lock_config($vmid,sub {
+        PVE::Cluster::cfs_update();
+        my $conf=$class->load_config($vmid);
+        $class->check_lock($conf);
+        my $before=edit($kind,$conf,$set,$count);
+        print "$kind $vmid CPU set ",($before//'auto')," -> ",($set//'auto'),"\n";
+        if (!$apply) {
+            print "Preview only. Re-run with --apply for a stopped guest.\n";
+            return;
+        }
+        die "Stop the guest before changing its CPU set\n" if
+            ($kind eq 'ct' ? PVE::LXC::check_running($vmid) : PVE::QemuServer::check_running($vmid));
+        return if ($before//'') eq ($set//'');
+        PVE::Cluster::check_cfs_quorum();
+        $class->write_config($vmid,$conf);
+        PVE::Cluster::cfs_update();
+        my $saved=field($kind,$class->load_config($vmid));
+        die "Readback differs. Review the guest configuration before starting it.\n"
+            unless ($saved//'') eq ($set//'');
+        print "Saved and verified. It takes effect at the next guest start.\n";
+    });
+}
+main(@ARGV) unless caller;
+1;

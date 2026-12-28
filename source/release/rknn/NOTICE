@@ -1,0 +1,13 @@
+# R13-RC7.1 的 RK3576 模型开发与测试环境
+
+Debian、PVE 宿主及 PVE 随附的 `r76s-media` 容器包均离线预装 ARM64 RKNN Runtime 2.5.0，位置为 `/usr/local/lib/librknnrt.so`。运行模型测试无需联网。镜像保留测试程序、条纹分类模型和参考输出，不包含 SDK 开发头文件。容器使用 NPU 还需由宿主分配对应设备。
+
+## 来源和许可
+
+运行库取自 [aiRockchip RKNN Model Zoo](https://github.com/airockchip/rknn_model_zoo/tree/837db8e992815ff8647eadb709f07067f4bc3a71/3rdparty/rknpu2/Linux/aarch64) 的 `3rdparty/rknpu2/Linux/aarch64/librknnrt.so`。固定提交为 `837db8e992815ff8647eadb709f07067f4bc3a71`。该仓库的 [CMake 构建规则](https://github.com/airockchip/rknn_model_zoo/blob/837db8e992815ff8647eadb709f07067f4bc3a71/3rdparty/CMakeLists.txt) 将相应运行库安装到示例的库目录。
+
+使用前请阅读 `/usr/share/doc/r76s-media/` 中保留的 [RKNN-LICENSE](https://raw.githubusercontent.com/airockchip/rknn-toolkit2/2c723177a94fac65cbc036d722907ddbc91980cf/LICENSE) 和 [model-zoo-LICENSE](https://raw.githubusercontent.com/airockchip/rknn_model_zoo/837db8e992815ff8647eadb709f07067f4bc3a71/LICENSE)。后者是 Model Zoo 仓库的 Apache 2.0 许可。运行库作为 RK3576 兼容应用开发与测试的组件随环境提供，适用原组件条款。本工程不单独发布 SDK，也不对运行库另行授予再分发权。
+
+运行库 SHA256  4b6cc575bedf8952b13db4b1190fa3b3d2ac213f00be774ff6ccd19d651970c0
+
+BSP 非阻塞调用可能返回上一帧分值，建议使用阻塞提交并逐帧核对结果。

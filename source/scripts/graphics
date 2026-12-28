@@ -1,0 +1,30 @@
+#!/bin/bash
+set -euo pipefail
+edition=$1
+root=/build/rootfs/$edition
+cp /repo/config/backports.sources "$root/etc/apt/sources.list.d/"
+cp /repo/work/downloads/ffmpeg-rk.deb "$root/tmp/ffmpeg-rk.deb"
+/repo/scripts/in-root "$edition" /bin/bash -se <<'MEDIA'
+apt-get update -o APT::Update::Error-Mode=any
+apt-cache policy mesa-vulkan-drivers mesa-opencl-icd libgl1-mesa-dri
+apt-get -y --no-install-recommends install /tmp/ffmpeg-rk.deb clinfo vulkan-tools \
+    openssl iperf3 tcpdump iotop-c iptraf-ng linuxptp libgpiod-dev \
+    evtest sysfsutils iputils-arping socat bash-completion powertop python3-psutil
+apt-get -y --no-install-recommends -t trixie-backports install libgl1-mesa-dri libegl-mesa0 \
+   mesa-vulkan-drivers mesa-opencl-icd
+rm /tmp/ffmpeg-rk.deb
+apt-get clean
+apt-get check
+MEDIA
+cp -a /build/stage/media/. "$root/"
+ln -sfn /usr/lib/jellyfin-ffmpeg/ffmpeg "$root"/usr/local/bin/ffmpeg-rk
+ln -sfn /usr/lib/jellyfin-ffmpeg/ffprobe "$root"/usr/local/bin/ffprobe-rk
+/repo/scripts/in-root "$edition" /bin/bash -se <<'MEDIA'
+ldconfig
+ldconfig -p | grep -E 'librknnrt|librockchip_mpp|librga\.so'
+ffmpeg-rk -hide_banner -hwaccels
+ffmpeg-rk -hide_banner -encoders | grep rkmpp
+ffmpeg-rk -hide_banner -decoders | grep rkmpp
+ffmpeg-rk -hide_banner -filters | grep rkrga
+python3 -c 'import ctypes; [ctypes.CDLL(n) for n in ["librockchip_mpp.so", "librga.so", "librknnrt.so"]]'
+MEDIA

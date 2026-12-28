@@ -1,0 +1,65 @@
+#!/bin/bash
+set -euo pipefail
+dir=$1 id=$2 edition=$3
+[[ $id =~ ^[0-9a-f-]{36}$ && ( $edition == debian || $edition == pve ) ]]
+for k in lts bsp; do
+    cp -a "/build/stage/$k/firmware" "$dir/$k"
+    cp "/build/stage/$k/version" "$dir/$k/version.txt"
+done
+lts=$(<"$dir/lts/version.txt")
+bsp=$(<"$dir/bsp/version.txt")
+os='Debian GNU/Linux 13'
+if [[ $edition == pve ]]; then os='Proxmox VE 9'; fi
+printf 'R76S-R13\n' >"$dir/R76S13.ID"
+common="root=PARTUUID=$id rootfstype=ext4 rw rootwait=45 panic=12 oops=panic coherent_pool=2M cma=256M apparmor=1 security=apparmor loglevel=4 console=tty1"
+up="console=ttyS0,1500000n8 earlycon=uart8250,mmio32,0x2ad40000"
+vendor="console=ttyFIQ0,1500000n8"
+# No initrd required. Root ext4 and both MMC drivers are built into each Image.
+cat >"$dir/extlinux/extlinux.conf" <<EOF
+DEFAULT stock
+TIMEOUT 40
+MENU TITLE NanoPi R76S / $os
+
+LABEL turbo
+  MENU LABEL $lts | Cooluc OC + RKNN + MPP + RGA
+  LINUX /lts/Image
+  FDT /lts/rk3576-nanopi-r76s.dtb
+  APPEND $common $up r76s.profile=turbo
+
+LABEL open
+  MENU LABEL $lts | Cooluc OC + Rocket + V4L2 + MPP encoders + RGA
+  LINUX /lts/Image
+  FDT /lts/rk3576-nanopi-r76s-open.dtb
+  APPEND $common $up r76s.profile=open
+
+LABEL stock
+  MENU LABEL $lts | Reference clocks + upstream media
+  LINUX /lts/Image
+  FDT /lts/rk3576-nanopi-r76s-stock.dtb
+  APPEND $common $up pcie_dw_rockchip.r76s_msi64=0 r76s.profile=stock
+
+LABEL bsp
+  MENU LABEL $bsp | Rockchip BSP + Mali G52 + RKNN + MPP + RGA
+  LINUX /bsp/Image
+  FDT /bsp/rk3576-nanopi-r76s.dtb
+  APPEND $common $vendor module_blacklist=panfrost r76s.profile=bsp
+EOF
+cat >"$dir/README.txt" <<EOF
+FriendlyElec NanoPi R76S / $os / ARM64
+
+R13 starts at reference clocks with the stock profile.
+Leave DEFAULT stock in place. Use r76s-profile turbo, open or bsp for a trial.
+First exercise the recovery path with r76s-profile --test-stock on a spare card.
+Turbo and open request higher clock rates and require active cooling.
+Start r76s-profile --confirm before 220 seconds of uptime. Finish before 225 seconds.
+Only use --keep after testing. A normal shutdown can then queue one more boot.
+Before that shutdown a crash or power cut leaves the default stock boot.
+Run r76s-profile stock to cancel the next trial.
+The optional BSP GPU runtime and its license are in /opt/r76s/mali/.
+Only run r76s-mali programs if you agree to the included ARM terms.
+After boot, use r76s-profile, r76s-check, or r76s-check --stress 120 as root.
+Use r76s-header to inspect the 8-pin FPC setting. Power down before wiring.
+The standard 6.18 DTB leaves the shared pins as GPIO. The BSP enables UART6.
+Run r76s-bindings for driver checks and r76s-bench --help for measurements.
+LAN uses DHCP on vmbr0. WAN is vmbr1, without a host address.
+EOF

@@ -1,0 +1,228 @@
+#!/usr/bin/python3 -I
+"""Temporary, exclusive WAN hand-off to one trusted unprivileged local LXC.
+Preview by default. The host still owns the PCI function, driver and DMA.
+"""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import subprocess as sp
+import sys
+
+IP = '/usr/sbin/ip'
+NET = Path('/sys/class/net')
+STATE = Path('/run/r76s-ct-wan.json')
+NS = 'r76s-ct-wan'
+MOUNT = Path('/run/netns') / NS
+BDF = re.compile(r'[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]')
+DRIVER = 'r8125'
+PATHS = {'lan': {'22000000.pcie', '2a200000.pcie'}, 'wan': {'22400000.pcie', '2a210000.pcie'}}
+
+
+def need(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+def cmd(*args, quiet=False):
+    p = sp.run(args, text=True, stdin=sp.DEVNULL, capture_output=True, timeout=12)
+    if p.returncode:
+        if quiet:
+            return ''
+        raise ValueError(Path(args[0]).name + ' failed: ' + p.stderr.strip()[:160])
+    return p.stdout.strip()
+
+
+def identity(name, remote=False):
+    pre = ('/usr/bin/nsenter', '--net=' + str(MOUNT), '--') if remote else ()
+    fields = dict(line.split(': ', 1) for line in cmd(*pre, '/usr/sbin/ethtool', '-i', name, quiet=True).splitlines() if ': ' in line)
+    bus = fields.get('bus-info', '')
+    return bus if fields.get('driver') == DRIVER and BDF.fullmatch(bus) else None
+
+
+def hardware():
+    model = set(Path('/proc/device-tree/compatible').read_text().split('\0'))
+    need('rockchip,rk3576' in model and model & {'friendlyarm,nanopi-r76s','friendlyelec,nanopi-r76s'}, 'R76S only')
+    for name, paths in PATHS.items():
+        dev = (NET / name / 'device').resolve(strict=True)
+        need(paths.intersection(dev.parts) and identity(name) == dev.name, name + ' PCIe controller mismatch')
+        need((dev / 'vendor').read_text().strip() == '0x10ec' and (dev / 'device').read_text().strip() == '0x8125',
+             'Expected two RTL8125 devices')
+
+
+def links(remote=False):
+    where = ('-n', NS) if remote else ()
+    return {row['ifname']: row for row in json.loads(cmd(IP, *where, '-j', 'address', 'show'))}
+
+
+def protection():
+    rules = cmd('/usr/sbin/nft', '-n', 'list', 'chain', 'inet', 'r76s_host', 'input')
+    need(any('iifname' in s and '"wan"' in s and '"vmbr1"' in s and ' drop' in s for s in rules.splitlines()),
+         'WAN host input protection missing')
+    for name in ('wan', 'vmbr1'):
+        for ipv, key, want in (('ipv6','disable_ipv6','1'),('ipv4','arp_ignore','8')):
+            path = Path('/proc/sys/net') / ipv / 'conf' / name / key
+            need(path.read_text().strip() == want, name + ' host protection missing')
+
+
+def current(guest):
+    data = cmd('/usr/bin/lxc-info', '-n', guest, '-pH')
+    need(data.isdecimal() and int(data)>1, 'Start the local container first')
+    return int(data)
+
+
+def netns(pid):
+    return os.stat(f'/proc/{pid}/ns/net').st_ino
+
+
+def preflight(guest):
+    need(not STATE.exists() and not MOUNT.exists(), 'Previous WAN lease still present. Recover it first.')
+    need(Path('/etc/r76s/edition').read_text().strip() == 'pve', 'PVE only')
+    need(netns(1) == netns('self'), 'Run in the host network namespace')
+    config = (Path('/etc/pve/lxc') / (guest + '.conf')).read_text().split('\n[',1)[0]
+    need(re.search(r'(?m)^unprivileged: 1$',config), 'Only unprivileged local containers are accepted')
+    need(not re.search(r'(?m)^(lock:|lxc\.net|lxc\.namespace|lxc\.hook)',config), 'Unsupported network, hooks, or guest lock')
+    pid = current(guest)
+    inode = netns(pid)
+    need(inode != netns('self'), 'The guest must have its own network namespace')
+    hardware()
+    lan, wan = identity('lan'), identity('wan')
+    need(lan and wan and lan != wan, 'PCI identity mismatch')
+    devices = links()
+    need(devices['lan'].get('master') == 'vmbr0' and 'UP' in devices['vmbr0']['flags'] and
+         any(a['family']=='inet' and a['scope']=='global' for a in devices['vmbr0']['addr_info']), 'LAN management unavailable')
+    port = devices['wan']
+    need(port.get('master')=='vmbr1' and sorted(p.name for p in (NET/'vmbr1/brif').iterdir())==['wan'],
+         'vmbr1 must have only its physical WAN port, no taps or guest veth')
+    for name in ('vmbr1','wan'):
+        need('UP' in devices[name]['flags'] and not devices[name]['addr_info'], name + ' must be up and unnumbered')
+        expected = ['upper_vmbr1'] if name=='wan' else []
+        need(sorted(p.name for p in (NET/name).glob('upper_*')) == expected, 'Additional upper network device')
+        for family in ('-4','-6'):
+            need(not cmd(IP, family, 'route', 'show', 'table', 'all', 'dev', name), 'WAN host route exists')
+    protection()
+    return dict(guest=guest,pid=pid,ns=inode,wan=wan,lan=lan,mtu=port['mtu'],address=port['address'])
+
+
+def save(data):
+    with STATE.open('x') as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def guarded(data):
+    return identity('lan') == data['lan'] and (NET/'lan/master').resolve(strict=True)==(NET/'vmbr0').resolve(strict=True)
+
+
+def reclaim(guest):
+    if not STATE.exists():
+        return
+    d=json.loads(STATE.read_text())
+    need(d['guest']==guest and d['lan']!=d['wan'] and BDF.fullmatch(d['wan']), 'Lease belongs to another guest')
+    need(guarded(d),'Management topology changed. Review WAN before manual recovery.')
+    present=MOUNT.exists()
+    if present:
+        need(MOUNT.stat().st_ino==d['ns'], 'Unexpected namespace mount')
+    if not (NET/'wan').exists():
+        need(present,'WAN missing and guest namespace not retained')
+        matches=[name for name in links(True) if identity(name,True)==d['wan']]
+        need(len(matches)==1,'Original WAN PCI identity not uniquely found in the guest')
+        name=matches[0]
+        cmd(IP,'-n',NS,'link','set','dev',name,'down')
+        if links(True)[name].get('master'):
+            cmd(IP,'-n',NS,'link','set','dev',name,'nomaster')
+        cmd(IP,'-n',NS,'link','set','dev',name,'netns','1','name','wan')
+    need(identity('wan')==d['wan'], 'A different port has occupied the WAN name')
+    hw=links()['wan']
+    need(hw.get('master') in (None,'vmbr1') and not hw['addr_info'],'Conflicting host WAN setup')
+    if hw.get('master')!='vmbr1':
+        cmd(IP,'link','set','dev','wan','down')
+        cmd(IP,'link','set','dev','wan','address',d['address'],'mtu',str(d['mtu']))
+        cmd('/usr/local/libexec/r76s/wan-guard')
+        protection()
+        cmd(IP,'link','set','dev','wan','master','vmbr1')
+    cmd(IP,'link','set','dev','wan','up')
+    final=links()
+    need(final['wan'].get('master')=='vmbr1' and not final['wan']['addr_info'] and
+         not final['vmbr1']['addr_info'] and guarded(d), 'WAN was not fully restored')
+    protection()
+    if present:
+        cmd(IP,'netns','delete',NS)
+    STATE.unlink()
+    print('WAN restored to vmbr1. LAN unchanged.', flush=True)
+
+
+def notify():
+    address=os.getenv('NOTIFY_SOCKET')
+    if address:
+        if address[0]=='@':
+            address='\0'+address[1:]
+        with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as s:
+            s.sendto(b'READY=1',address)
+
+
+def lend(guest,d):
+    stopping=False
+    def stop(*_):
+        nonlocal stopping
+        stopping=True
+    for sig in (signal.SIGINT,signal.SIGTERM,signal.SIGHUP):
+        signal.signal(sig,stop)
+    fd=os.pidfd_open(d['pid'])
+    try:
+        need(current(guest)==d['pid'] and netns(d['pid'])==d['ns'], 'Guest changed before hand-off')
+        save(d)
+        try:
+            cmd(IP,'netns','attach',NS,str(d['pid']))
+            need(d['ns']==MOUNT.stat().st_ino and 'wan' not in links(True), 'Wrong namespace or guest WAN name occupied')
+            need(guarded(d) and identity('wan')==d['wan'] and
+                 sorted(p.name for p in (NET/'vmbr1/brif').iterdir())==['wan'] and not stopping, 'Topology changed before hand-off')
+            cmd(IP,'link','set','dev','wan','down')
+            cmd(IP,'link','set','dev','wan','nomaster')
+            cmd(IP,'link','set','dev','wan','netns',NS)
+            need(not (NET/'wan').exists() and identity('wan',True)==d['wan'] and guarded(d),'WAN transfer did not verify')
+            cmd(IP,'-n',NS,'link','set','dev','wan','up')
+            print('Exclusive WAN interface in CT ' + guest + '. The host driver retains PCI and DMA.',flush=True)
+            notify()
+            p=select.poll()
+            p.register(fd, select.POLLIN)
+            while not stopping and not p.poll(1000):
+                pass
+        finally:
+            reclaim(guest)
+    finally:
+        os.close(fd)
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
+    parser.add_argument('guest',help='local CT ID')
+    opt=parser.add_mutually_exclusive_group()
+    opt.add_argument('--attach',action='store_true',help='hold WAN in this CT until SIGTERM, Ctrl+C or guest exit')
+    opt.add_argument('--recover',action='store_true',help='restore WAN from a stopped lease')
+    args=parser.parse_args()
+    need(os.getuid()==0 and re.fullmatch(r'[1-9][0-9]{2,8}',args.guest),'Requires root and numeric CT ID')
+    os.umask(0o077)
+    with open('/run/r76s-ct-wan.lock','a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if args.recover:
+            return reclaim(args.guest)
+        data=preflight(args.guest)
+        print('WAN preflight OK for CT '+args.guest+'. No PCI passthrough.',flush=True)
+        if args.attach:
+            lend(args.guest,data)
+        else:
+            print('Preview only. Start r76s-ct-wan@'+args.guest+'.service to lend the WAN port.')
+
+
+if __name__=='__main__':
+    try:
+        main()
+    except (OSError, KeyError, ValueError, sp.SubprocessError) as exc:
+        sys.exit('WAN lease: '+str(exc))

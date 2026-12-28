@@ -1,0 +1,39 @@
+#!/bin/bash
+# Stage an Image, matching development headers, dtbs and all in-tree modules.
+set -euo pipefail
+case $1 in
+    lts) cd /build/src/lts-final ;;
+    bsp) cd /build/src/linux-bsp ;;
+    *) exit 2 ;;
+esac
+export KBUILD_BUILD_USER=r76s KBUILD_BUILD_HOST=arm64 ARCH=arm64 KBUILD_BUILD_VERSION=1
+export KBUILD_BUILD_TIMESTAMP='Thu, 24 Dec 2026 00:00:00 +0000'
+export KCFLAGS='-mtune=cortex-a72.cortex-a53' CCACHE_DIR=/build/ccache
+dest=/build/stage/$1
+version=$(<include/config/kernel.release)
+[[ $version == 6.*-r76s* && -s Module.symvers && -s vmlinux && -s arch/arm64/boot/Image ]]
+rm -rf "$dest"
+install -d "$dest"/{boot,firmware,usr/src,usr/share/doc/r76s-linux}
+make -j"${JOBS:-6}" CC='ccache gcc' INSTALL_MOD_PATH="$dest" INSTALL_MOD_STRIP=1 modules_install
+tree=$dest/lib/modules/$version
+headers=$dest/usr/src/linux-headers-$version
+srctree=. SRCARCH=arm64 CC=gcc HOSTCC=gcc scripts/package/install-extmod-build "$headers"
+install -m644 .config "$headers/.config"
+# Out-of-tree DKMS builds also need the Kconfig and dt-bindings, but not vmlinux.
+rm -f "$tree/build" "$tree/source"
+ln -s "/usr/src/linux-headers-$version" "$tree/build"
+install -m644 .config "$dest/boot/config-$version"
+install -m644 System.map "$dest/boot/System.map-$version"
+install -m644 arch/arm64/boot/Image "$dest/firmware/"
+d=arch/arm64/boot/dts/rockchip
+install -m644 "$d"/rk3576-nanopi-r76s.dtb "$dest/firmware/"
+install -m644 "$d"/rk3576-nanopi-r76s*-header-*.dtb "$dest/firmware/"
+if [[ $1 == lts ]]; then
+    install -m644 "$d"/rk3576-nanopi-r76s-{open,stock}.dtb "$dest/firmware/"
+fi
+/repo/scripts/pstore-dt "$dest"/firmware/*.dtb
+install -m644 COPYING "$dest/usr/share/doc/r76s-linux/COPYING-$version"
+install -m644 LICENSES/preferred/GPL-2.0 "$dest/usr/share/doc/r76s-linux/"
+printf '%s\n' "$version" >"$dest/version"
+file "$dest/firmware/Image"
+du -sh "$dest"/*

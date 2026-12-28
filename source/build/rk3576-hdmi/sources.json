@@ -1,0 +1,50 @@
+{
+  "bsp": {
+    "drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c": [
+      "e28f96de9369e4621e8252516a441d5f6dab7ebf9a395b25a950e27ef980eafc",
+      "83ce46aae2de4e825d35d54b944c840f50292dceb86682f0b4e2095db1a224c4"
+    ]
+  },
+  "lts": {
+    "drivers/gpu/drm/bridge/synopsys/Kconfig": [
+      "e41b243bc08a387e2115065d7c102e3e7ef7965bb942b60392d9fa5ab76f00aa",
+      "e41b243bc08a387e2115065d7c102e3e7ef7965bb942b60392d9fa5ab76f00aa",
+      "780a9427009f6fa220c91544f9b0f4d7cb0ad89c7eefcff27d1fb105ebe5b86e"
+    ],
+    "drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.c": [
+      "9057ec025dad316c0f5e90f0db5240c2d85a39e8c9d2e6a4a3671ba6361914b9",
+      "cd25484e2906876608c409a1b33ee41ec75927f61b0bc75fc5a554f608febfb9",
+      "b76c59a839a82181e593a24b049db7afca5bc6dc9e92a32bdabb786fbd3d366a"
+    ],
+    "drivers/gpu/drm/bridge/synopsys/dw-hdmi-qp.h": [
+      "6bbfd4eaffe706fc6e1ac8226d29b032ead7e876f014a76ac3112946e6c342ac",
+      "6bbfd4eaffe706fc6e1ac8226d29b032ead7e876f014a76ac3112946e6c342ac",
+      "053a52c7735640907ee13f20ba96554ffbed9e2657ee22278c6a45c89d6aa6dc"
+    ],
+    "drivers/gpu/drm/display/drm_bridge_connector.c": [
+      "0e9be3a6b7e4e4fd333b9e752ffb3ecc63a3e03ca378baebfd5332af0352a320",
+      "36661c5c4d44ade67439e659d0d35ee08d08c49767c7308b43976eb5d279c419",
+      "36661c5c4d44ade67439e659d0d35ee08d08c49767c7308b43976eb5d279c419"
+    ],
+    "drivers/gpu/drm/drm_bridge.c": [
+      "362d80220269e2a570599271f0c1df52c942152d794c3a30c106ee80615c8220",
+      "e9337853a3734faa20769e83ef3c8286b3928d21d458c2db54e236a0099225e5",
+      "e9337853a3734faa20769e83ef3c8286b3928d21d458c2db54e236a0099225e5"
+    ],
+    "drivers/gpu/drm/rockchip/dw_hdmi_qp-rockchip.c": [
+      "6fd2b89edbb2bb6b6a8c3e21fc177218c72560d2ea043a2b4c22ed383b3a6de5",
+      "5e44094faff272b6c963cf7602d6e38d9c95a8c42040b01062def143b35841dd",
+      "92661482fb4f12dd022451d708c5958d5da064186917df30de0edfd2d0b7c784"
+    ],
+    "include/drm/bridge/dw_hdmi_qp.h": [
+      "55e10150091eb4566ac9faaada0f74dde09af2c9a46be5c7779f2a04a5192420",
+      "55e10150091eb4566ac9faaada0f74dde09af2c9a46be5c7779f2a04a5192420",
+      "0a20f6517bd787c77007b98893a8de3decfface88c33d6aa1979368d49df2329"
+    ],
+    "include/drm/drm_bridge.h": [
+      "b89d12dade74a7a9e58869ce35d70037dbec4877f9da665aa81ff81785996f0c",
+      "c7a18dfffbb2d7939f4832fdc08b9f17b52a5f94e924308a1251b02ed5a155a1",
+      "c7a18dfffbb2d7939f4832fdc08b9f17b52a5f94e924308a1251b02ed5a155a1"
+    ]
+  }
+}

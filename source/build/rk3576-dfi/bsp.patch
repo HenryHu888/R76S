@@ -1,0 +1,221 @@
+diff --git a/drivers/devfreq/event/rockchip-dfi.c b/drivers/devfreq/event/rockchip-dfi.c
+index 51499bd..def4995 100644
+--- a/drivers/devfreq/event/rockchip-dfi.c
++++ b/drivers/devfreq/event/rockchip-dfi.c
+@@ -133,6 +133,8 @@ struct rockchip_dfi {
+ 	int usecount;
+ 	struct mutex mutex;
+ 	u32 ddr_type;
++	/* RK3576 shares free-running DDRMON counters between devfreq and perf. */
++	bool continuous;
+ 	u32 mon_version;
+ 	u32 mon_ctrl0;
+ 	u32 mon_ctrl1;
+@@ -329,12 +331,22 @@ static int rockchip_dfi_enable(struct rockchip_dfi *dfi)
+ 		goto out;
+ 
+ 	rockchip_dfi_get_mon_version(dfi);
+-
++	if (dfi->continuous && dfi->mon_version >= 0x40) {
++		/* Same unfiltered read and write counters as mainline RK3576. */
++		dfi->mon_read_num = 0x2c;
++		dfi->mon_write_num = 0x28;
++	}
+ 	rockchip_dfi_start_counters(dfi);
+ 
+-	rockchip_dfi_clk_disable(dfi);
++	/* The perf callbacks, including the hrtimer, cannot prepare clocks. */
++	if (dfi->continuous)
++		dfi->last_read_ns = 0;
++	else
++		rockchip_dfi_clk_disable(dfi);
+ 
+ out:
++	if (ret)
++		dfi->usecount--;
+ 	mutex_unlock(&dfi->mutex);
+ 
+ 	return ret;
+@@ -353,9 +365,11 @@ static void rockchip_dfi_disable(struct rockchip_dfi *dfi)
+ 	if (dfi->usecount > 0)
+ 		goto out;
+ 
+-	ret = rockchip_dfi_clk_enable(dfi);
+-	if (ret)
+-		goto out;
++	if (!dfi->continuous) {
++		ret = rockchip_dfi_clk_enable(dfi);
++		if (ret)
++			goto out;
++	}
+ 
+ 	rockchip_dfi_stop_counters(dfi);
+ 
+@@ -371,12 +385,14 @@ static void rockchip_dfi_read_counters(struct rockchip_dfi *dfi, struct dmc_coun
+ 	unsigned long flags;
+ 	void __iomem *dfi_regs = dfi->regs;
+ 
+-	ret = rockchip_dfi_clk_enable(dfi);
+-	if (ret)
+-		return;
++	if (!dfi->continuous) {
++		ret = rockchip_dfi_clk_enable(dfi);
++		if (ret)
++			return;
+ 
+-	local_irq_save(flags);
+-	rockchip_dfi_stop_counters(dfi);
++		local_irq_save(flags);
++		rockchip_dfi_stop_counters(dfi);
++	}
+ 
+ 	for (i = 0; i < dfi->max_channels; i++) {
+ 		if (!(dfi->channel_mask & BIT(i)))
+@@ -389,13 +405,15 @@ static void rockchip_dfi_read_counters(struct rockchip_dfi *dfi, struct dmc_coun
+ 			readl_relaxed(dfi_regs + i * dfi->ddrmon_stride + dfi->mon_access_num);
+ 		count_num =
+ 			readl_relaxed(dfi_regs + i * dfi->ddrmon_stride + dfi->mon_count_num);
+-		res->c[i].clock_cycles = (u64)count_num * dfi->count_rate;
++		res->c[i].clock_cycles = dfi->continuous ? count_num :
++					 (u64)count_num * dfi->count_rate;
+ 	}
+ 
+-	rockchip_dfi_start_counters(dfi);
+-	local_irq_restore(flags);
+-
+-	rockchip_dfi_clk_disable(dfi);
++	if (!dfi->continuous) {
++		rockchip_dfi_start_counters(dfi);
++		local_irq_restore(flags);
++		rockchip_dfi_clk_disable(dfi);
++	}
+ }
+ 
+ static int rockchip_dfi_event_disable(struct devfreq_event_dev *edev)
+@@ -423,7 +441,7 @@ static int rockchip_dfi_get_event(struct devfreq_event_dev *edev,
+ 				  struct devfreq_event_data *edata)
+ {
+ 	struct rockchip_dfi *dfi = devfreq_event_get_drvdata(edev);
+-	struct dmc_count count;
++	struct dmc_count count = {};
+ 	u64 now, window;
+ 	u64 access = 0, clock_cycles = 0;
+ 	int i;
+@@ -439,6 +457,8 @@ static int rockchip_dfi_get_event(struct devfreq_event_dev *edev,
+ 	window = dfi->last_read_ns ? now - dfi->last_read_ns : 0;
+ 	if (!window || window > DFI_COUNT_WINDOW_MAX_NS) {
+ 		rockchip_dfi_read_counters(dfi, &count);
++		if (dfi->continuous)
++			dfi->last_event_count = count;
+ 		dfi->last_read_ns = ktime_get_boottime_ns();
+ 		msleep(DFI_FALLBACK_WINDOW_MS);
+ 	}
+@@ -446,6 +466,16 @@ static int rockchip_dfi_get_event(struct devfreq_event_dev *edev,
+ 	rockchip_dfi_read_counters(dfi, &count);
+ 	dfi->last_read_ns = ktime_get_boottime_ns();
+ 
++	/* Sample the dynamic CKR from process context only. */
++	if (dfi->continuous && dfi->dram_dynamic_info_reg &&
++	    (dfi->ddr_type == ROCKCHIP_DDRTYPE_LPDDR5 ||
++	     dfi->ddr_type == ROCKCHIP_DDRTYPE_LPDDR5X)) {
++		u32 reg;
++
++		if (!regmap_read(dfi->regmap_pmu, dfi->dram_dynamic_info_reg, &reg))
++			dfi->lp5_ckr = READ_LP5_CKR(reg);
++	}
++
+ 	/* We can only report one channel, so find the busiest one */
+ 	for (i = 0; i < dfi->max_channels; i++) {
+ 		u64 a, c;
+@@ -456,7 +486,14 @@ static int rockchip_dfi_get_event(struct devfreq_event_dev *edev,
+ 		a = count.c[i].access;
+ 		c = count.c[i].clock_cycles;
+ 
+-		if (a > access) {
++		if (dfi->continuous) {
++			const struct dmc_count_channel *last = &dfi->last_event_count.c[i];
++
++			a = (u32)(a - last->access);
++			c = (u64)(u32)(c - last->clock_cycles) * dfi->count_rate;
++		}
++
++		if (a > access || (dfi->continuous && !clock_cycles)) {
+ 			access = a;
+ 			clock_cycles = c;
+ 		}
+@@ -493,6 +530,7 @@ static void rockchip_ddr_perf_counters_add(struct rockchip_dfi *dfi,
+ 					   struct dmc_count *res)
+ {
+ 	const struct dmc_count *last = &dfi->last_perf_count;
++	u64 mask = dfi->continuous ? U32_MAX : U64_MAX;
+ 	int i;
+ 
+ 	for (i = 0; i < dfi->max_channels; i++) {
+@@ -500,13 +538,13 @@ static void rockchip_ddr_perf_counters_add(struct rockchip_dfi *dfi,
+ 			continue;
+ 
+ 		res->c[i].read_access = dfi->total_count.c[i].read_access +
+-			(now->c[i].read_access - last->c[i].read_access);
++			((now->c[i].read_access - last->c[i].read_access) & mask);
+ 		res->c[i].write_access = dfi->total_count.c[i].write_access +
+-			(now->c[i].write_access - last->c[i].write_access);
++			((now->c[i].write_access - last->c[i].write_access) & mask);
+ 		res->c[i].access = dfi->total_count.c[i].access +
+-			(now->c[i].access - last->c[i].access);
++			((now->c[i].access - last->c[i].access) & mask);
+ 		res->c[i].clock_cycles = dfi->total_count.c[i].clock_cycles +
+-			(now->c[i].clock_cycles - last->c[i].clock_cycles);
++			((now->c[i].clock_cycles - last->c[i].clock_cycles) & mask);
+ 	}
+ }
+ 
+@@ -615,6 +653,8 @@ static int rockchip_ddr_perf_event_init(struct perf_event *event)
+ 		return -EINVAL;
+ 	}
+ 
++	if (dfi->continuous)
++		event->cpu = dfi->cpu;
+ 	return 0;
+ }
+ 
+@@ -622,15 +662,14 @@ static u64 rockchip_ddr_perf_event_get_count(struct perf_event *event)
+ {
+ 	struct rockchip_dfi *dfi = container_of(event->pmu, struct rockchip_dfi, pmu);
+ 	int blen = dfi->burst_len;
+-	struct dmc_count total, now;
++	struct dmc_count total = {}, now = {};
+ 	unsigned int seq;
+ 	u64 count = 0;
+ 	int i;
+ 
+-	rockchip_dfi_read_counters(dfi, &now);
+-
+ 	do {
+ 		seq = read_seqbegin(&dfi->count_seqlock);
++		rockchip_dfi_read_counters(dfi, &now);
+ 		rockchip_ddr_perf_counters_add(dfi, &now, &total);
+ 	} while (read_seqretry(&dfi->count_seqlock, seq));
+ 
+@@ -827,7 +866,13 @@ static int rockchip_ddr_perf_init(struct rockchip_dfi *dfi)
+ 
+ 	dfi->cpuhp_state = ret;
+ 
+-	rockchip_dfi_enable(dfi);
++	ret = rockchip_dfi_enable(dfi);
++	if (ret) {
++		cpuhp_remove_multi_state(dfi->cpuhp_state);
++		return ret;
++	}
++	if (dfi->continuous)
++		dfi->count_multiplier = dfi->count_rate;
+ 
+ 	ret = devm_add_action_or_reset(dfi->dev, rockchip_ddr_cpuhp_remove_state, dfi);
+ 	if (ret)
+@@ -1084,6 +1129,7 @@ static int rk3572_dfi_init(struct rockchip_dfi *dfi)
+ 
+ static int rk3576_dfi_init(struct rockchip_dfi *dfi)
+ {
++	dfi->continuous = true;
+ 	dfi->dram_dynamic_info_reg = RK3576_PMUGRF_OS_REG6;
+ 
+ 	dfi->max_channels = 2;

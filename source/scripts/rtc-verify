@@ -1,0 +1,296 @@
+#!/usr/bin/python3 -IB
+"""Read-only R76S HYM8563, kernel/chrony, clock epoch and PVE certificate date checks."""
+import argparse
+import contextlib
+import errno
+import json
+import math
+import os
+from pathlib import Path
+import re
+import ssl
+import stat
+import subprocess as sp
+import time
+
+BUILD = Path("/usr/lib/clock-epoch")
+CACHE = Path("/var/lib/systemd/timesync")
+RTC = Path("/sys/class/rtc/rtc0")
+FIRST = 1767225600             # 2026-01-01 UTC, before the first R76S image
+LIMIT = 4102444800             # 2100-01-01 UTC, HYM8563 driver range ends here
+WINDOW = 473364000             # systemd v257 upstream default RTC sanity interval
+BSP_RESET = 1609502400         # BSP fallback date, 2021-01-01 12:00:00 UTC
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def query(*args):
+    """Only structured, selected values leave this program. No NTP names, PEM contents or raw logs."""
+    try:
+        return sp.check_output(args, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+                               stderr=sp.DEVNULL, stdin=sp.DEVNULL, timeout=3).decode("ascii", "replace").strip()
+    except (OSError, sp.SubprocessError):
+        return ""
+
+
+def tracking(row, synced, now):
+    out = dict(kernel_synchronized=synced, trusted=False)
+    fields = row.split(",")
+    if len(fields) != 14 or "\n" in row or not re.fullmatch("[0-9A-F]{8}", fields[0]):
+        return out
+    try:
+        stratum = int(fields[2])
+        ref, offset, delay, dispersion = (float(fields[idx]) for idx in (3, 4, 10, 11))
+    except ValueError:
+        return out
+    if not all(map(math.isfinite, (ref, offset, delay, dispersion, now))) or dispersion < 0:
+        return out
+    age = now - ref
+    error = abs(offset) + abs(delay) / 2 + dispersion
+    if not (math.isfinite(error) and math.isfinite(age)):
+        return out
+    external = fields[0] not in ("00000000", "7F7F0101") and 1 <= stratum <= 15
+    normal = fields[13] == "Normal"
+    out.update(stratum=stratum, normal_leap=normal, external_reference=external,
+               reference_age_s=round(age, 3), error_estimate_s=round(error, 6),
+               trusted=bool(synced and normal and external and -2 <= age <= 3600 and
+                            abs(offset) <= 0.5 and error <= 2 and FIRST <= now < LIMIT))
+    return out
+
+
+def boottime():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def sync_status(*, sandboxed=False):
+    # chronyc 4.8 switches user even for loopback monitoring. The floor service has zero capabilities
+    # and cannot setuid. Keep its constrained identity only there. 4.6 does not have the -u option.
+    user = ()
+    if sandboxed and os.geteuid() == 0 and re.search(r"^CapBnd:\s+0+$", Path("/proc/self/status").read_text(), re.M):
+        if "-u USER" in query("/usr/bin/chronyc", "--help"):
+            user = ("-u", "root")
+    start, wall = boottime(), time.time()
+    # Use only local read-only UDP monitoring. chronyc's UNIX transport creates a client socket file.
+    row = query("/usr/bin/chronyc", *user, "-n", "-c", "-h", "127.0.0.1", "tracking")
+    state = query("/usr/bin/timedatectl", "show", "-p", "NTPSynchronized", "--value")
+    now, elapsed = time.time(), boottime() - start
+    info = tracking(row, {"yes": True, "no": False}.get(state), now)
+    info["stable_sample"] = 0 <= elapsed <= 6 and abs(now - wall - elapsed) <= 0.5
+    info["trusted"] &= info["stable_sample"]
+    return now, info
+
+
+def safe(metadata, is_dir=False):
+    kind = stat.S_ISDIR if is_dir else stat.S_ISREG
+    check(kind(metadata.st_mode) and metadata.st_uid == 0 and not metadata.st_mode & 0o022,
+          "untrusted clock path")
+    if not is_dir:
+        check(metadata.st_nlink == 1 and metadata.st_size == 0, "unexpected clock file")
+
+
+@contextlib.contextmanager
+def directory(path):
+    check(path.is_absolute() and ".." not in path.parts, "invalid clock directory")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("/", flags)
+    try:
+        for name in path.parts[1:]:
+            child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            safe(os.fstat(fd), True)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def stamp(fd, name="clock"):
+    try:
+        data = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    safe(data)
+    check(FIRST <= data.st_mtime < LIMIT, "clock timestamp out of range")
+    return data.st_mtime_ns
+
+
+def build_stamp(path=BUILD):
+    with directory(path.parent) as fd:
+        result = stamp(fd, path.name)
+    check(result is not None, "missing image epoch")
+    return result / 1e9
+
+
+def epochs(now, build=BUILD, cache=CACHE):
+    image, saved = None, None
+    if build.exists():
+        image = build_stamp(build)
+    if cache.exists():
+        with directory(cache) as fd:
+            ns = stamp(fd)
+        if ns is not None:
+            saved = ns / 1e9
+    newest = max(image or 0, saved or 0)
+    return dict(image=image, saved=saved, lower_bound=newest or None, age_s=round(now - saved, 3) if saved else None,
+                plausible=bool(image and newest <= now + 1 and FIRST <= now < min(LIMIT, newest + WINDOW)))
+
+
+def binding(rtc=RTC, compatible=Path("/proc/device-tree/compatible")):
+    ids = set(compatible.read_bytes().split(b"\0"))
+    check(b"rockchip,rk3576" in ids and ids & {b"friendlyarm,nanopi-r76s", b"friendlyelec,nanopi-r76s"},
+          "not R76S")
+    device = (rtc / "device").resolve(strict=True)
+    check(device.name == "2-0051" and (device / "driver").resolve(strict=True).name == "rtc-hym8563" and
+          b"haoyu,hym8563" in (device / "of_node/compatible").read_bytes().split(b"\0") and
+          (rtc / "name").read_text().strip() == "rtc-hym8563 2-0051", "wrong RTC binding")
+    boot = (rtc / "hctosys").read_text().strip()
+    check(boot in ("0", "1"), "invalid hctosys")
+    return int(boot)
+
+
+def sample(path=RTC / "since_epoch"):
+    start = boottime()
+    try:
+        # rtc_read_time -> hym8563_rtc_read_time checks SEC_VL. Never read raw I2C registers.
+        raw = path.read_text().strip()
+        check(raw.isascii() and raw.isdigit() and len(raw) <= 10, "invalid RTC seconds")
+        value = int(raw)
+    except OSError as exc:
+        if exc.errno != errno.EINVAL:
+            raise
+        value = None
+    now, end = time.time(), boottime()
+    return dict(rtc=value, utc=round(now, 3), boot_s=round((start + end) / 2, 3),
+                read_s=round(end - start, 3), delta_s=round(value - now, 3) if value is not None else None,
+                invalid_time=value is None)
+
+
+def journal(log):
+    rtc = [line.split("rtc-hym8563 2-0051: ", 1)[1] for line in log.splitlines()
+           if "rtc-hym8563 2-0051: " in line]
+    match = re.search(r"^setting system clock to .* UTC \((\d{1,10})\)$", "\n".join(rtc), re.M)
+    boot = int(match[1]) if match else None
+    return dict(voltage_low_seen=any("no valid clock/calendar values" in m or
+                                     "rtc information is invalid" in m for m in rtc),
+                read_failed_seen=any("hctosys: unable to read" in m for m in rtc),
+                rtc_log_available=bool(rtc), kernel_clock=boot,
+                bsp_placeholder=bool(boot and BSP_RESET <= boot < BSP_RESET + 60),
+                advanced_from_cache="System time advanced to timestamp on /var/lib/systemd/timesync/clock" in log,
+                advanced_from_image="System time advanced to timestamp on /usr/lib/clock-epoch" in log)
+
+
+def dates(data, now):
+    try:
+        before, after = data.splitlines()
+        if before.startswith("notBefore=") and after.startswith("notAfter="):
+            start = ssl.cert_time_to_seconds(before[10:])
+            end = ssl.cert_time_to_seconds(after[9:])
+            return dict(not_before=start, not_after=end, valid_now=start <= now <= end)
+    except (ValueError, OverflowError):
+        pass
+    return dict(valid_now=None)
+
+
+def pve_dates(now):
+    if not Path("/usr/bin/pveversion").exists():
+        return None
+    for name in ("pveproxy-ssl.pem", "pve-ssl.pem"):
+        path = Path("/etc/pve/local") / name
+        if path.is_symlink():
+            break
+        if path.is_file():
+            return dates(query("/usr/bin/openssl", "x509", "-in", str(path), "-noout", "-dates"), now)
+    return dict(valid_now=None)
+
+
+def close_to_utc(row):
+    return (row["rtc"] is not None and FIRST <= row["rtc"] < LIMIT and
+            row["read_s"] < 0.5 and abs(row["delta_s"]) <= 2)
+
+
+def evaluate(first, prev, last, sync, epoch, logs, tls, boot, options):
+    dt = last["boot_s"] - prev["boot_s"]
+    ticks = last["rtc"] - prev["rtc"] if last["rtc"] is not None and prev["rtc"] is not None else None
+    stable = bool(ticks is not None and dt >= 1.9 and ticks > 0 and abs(ticks - dt) <= 1.25)
+    correct = stable and close_to_utc(prev) and close_to_utc(last) and sync["trusted"]
+    # A system clock step alone can align UTC with an already ticking RTC. Do not count that as a write.
+    changed = first["rtc"] is None or (last["rtc"] is not None and
+                                       abs((last["rtc"] - first["rtc"]) -
+                                           (last["boot_s"] - first["boot_s"])) > 1.25)
+    recovered = bool(correct and changed and not close_to_utc(first) and first["read_s"] < 0.5)
+    evidence = logs["kernel_clock"]
+    boot_ok = bool(boot == 1 and evidence and FIRST <= evidence < LIMIT and
+                   abs(last["utc"] - last["boot_s"] - evidence) <= 5 and
+                   not logs["bsp_placeholder"] and not logs["read_failed_seen"] and not logs["voltage_low_seen"])
+    failures, pending = [], []
+    if not sync["trusted"]:
+        pending.append("network_time")
+    if not epoch["image"]:
+        pending.append("image_epoch")
+    elif not epoch["plausible"]:
+        failures.append("clock_outside_epoch")
+    if not stable:
+        (failures if ticks is not None and ticks <= 0 else pending).append("rtc_progress")
+    if not close_to_utc(last):
+        pending.append("rtc_vs_system_time")
+    elif not close_to_utc(prev):
+        pending.append("second_sample_after_sync")
+    if tls is not None and tls["valid_now"] is not True:
+        (failures if sync["trusted"] and tls["valid_now"] is False else pending).append("pve_certificate_dates")
+    if options.require_hctosys and not boot_ok:
+        pending.append("boot_from_valid_rtc")
+    if options.require_recovery and not recovered:
+        pending.append("invalid_or_stale_to_correct")
+    if options.require_floor and not (epoch["saved"] and epoch["image"] and
+                                      epoch["saved"] >= epoch["image"] and -1 <= epoch["age_s"] <= 1200):
+        pending.append("recent_persistent_epoch")
+    return dict(status="failed" if failures else "partial" if pending else "passed",
+                failed=failures, pending=pending, hctosys=boot, boot_clock_confirmed=boot_ok,
+                ticks=ticks, interval_s=round(dt, 3), in_sync=correct, recovery_observed=recovered,
+                first=first, previous=prev, last=last, chrony=sync, epoch=epoch, journal=logs,
+                pve_certificate_dates=tls, unpowered_retention="untested")
+
+
+def run(options):
+    boot = binding()
+    first = prev = sample()
+    logs = journal(query("/usr/bin/journalctl", "-b", "--no-pager", "-o", "cat", "-g",
+                         r"rtc-hym8563 2-0051:|System time advanced to timestamp on /"))
+    deadline = first["boot_s"] + options.wait_seconds
+    while True:
+        time.sleep(2)
+        last = sample()
+        now, sync = sync_status()
+        result = evaluate(first, prev, last, sync, epochs(now), logs, pve_dates(now), boot, options)
+        if result["status"] != "partial" or boottime() + 2 >= deadline:
+            return result
+        if (options.require_recovery and close_to_utc(first)) or (options.require_hctosys and not boot):
+            return result
+        time.sleep(min(8, max(0, deadline - boottime() - 2)))
+        prev = sample()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wait-seconds", type=int, default=0, help="retry incomplete checks for up to 900 s")
+    parser.add_argument("--require-floor", action="store_true", help="require a synchronized checkpoint within 20 min")
+    parser.add_argument("--require-hctosys", action="store_true", help="require confirmed RTC time at kernel boot")
+    parser.add_argument("--require-recovery", action="store_true", help="observe invalid/stale RTC become accurate")
+    options = parser.parse_args()
+    if not 0 <= options.wait_seconds <= 900:
+        parser.error("wait-seconds must be 0..900")
+    try:
+        report = run(options)
+    except OSError as exc:
+        report = dict(status="failed", errno=exc.errno)
+    except ValueError:
+        report = dict(status="failed", reason="binding, format or timestamp validation failed")
+    print(json.dumps(report, allow_nan=False, sort_keys=True))
+    return {"passed": 0, "failed": 1, "partial": 2}[report["status"]]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

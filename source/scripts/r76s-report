@@ -1,0 +1,230 @@
+#!/usr/bin/python3
+"""Produce a small JSON board acceptance report through stdout. Run on an R76S."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+
+MONITOR=runpy.run_path(str(Path(__file__).resolve().with_name("r76s-monitor")))
+PORTS = ("lan", "wan")
+LABELS = """root expansion|boot partition|no failed services|Rockchip driver bindings
+FPC uart6|FPC i2c4|FPC spi3|online CPU count|cpufreq clusters|Cooluc OPP exposed
+thermal sensors|DDR PMU|HDMI CEC controller|thermal guard|eMMC EXT_CSD|lan bridge|wan bridge|lan NIC|wan NIC|lan PCIe Gen2 x1
+wan PCIe Gen2 x1|vmbr0 management IPv4|vmbr1 no host address|wan no host address
+lan no host address|WAN host input guard|WAN bridge input guard|KVM device|KVM guest
+Wi-Fi interface|Bluetooth controller|HDMI connector|HDMI audio|Mali Bifrost kernel device
+Optional Mali userspace|Panfrost GLES2|RKNN core 0 and 1|Rocket NPU cores
+Rocket DRM accelerator|Rocket memory|V4L2 pixel integrity|GStreamer ONNX|DW watchdog
+/dev/mpp_service|/dev/rga|MPP H.264 encode|MPP H.264 decode + RGA scale + HEVC encode
+HEVC dimensions and frame count|MPP JPEG encode|MPP JPEG decode|MPP HEVC decode
+MPP VP9 decode|MPP AV1 decode|MPP video decode|PVE services|PVE standalone|pmxcfs
+PVE HTTPS|PVE version|PVE storage|ZFS module|ZFS version|ZFS hostid|/dev/dma_heap/system""".replace("\n","|").split("|")
+BINDINGS = """rockchip,rk3576-pcie rockchip,rk3576-dw-mshc rockchip,rk3576-dwcmshc
+snps,dwc3 haoyu,hym8563 rockchip,rk3576-dfi rockchip,rk3576-tsadc rockchip,rk3576-saradc snps,dw-wdt
+arm,mali-bifrost rockchip,rk3576-vop rockchip,rk3576-sai gpio-keys gpio-leds adc-keys
+rockchip,rk3576-dw-hdmi rockchip,rk3576-dmc rockchip,rk3576-dw-hdmi-qp rockchip,rk3576-rng
+rockchip,rk3576-rknpu rockchip,rkv-decoder-rk3576 rockchip,rk3576-rknn-core rockchip,rk3576-vdec
+rockchip,crypto-v4 rockchip,rga2 rockchip,mpp-service rockchip,rkv-encoder-rk3576-core
+rockchip,rkv-jpeg-decoder-v1 rockchip,rkv-jpeg-encoder-v1 rockchip,iep-v2 rockchip,vdpp-rk3576""".split()
+NAMES = sorted(LABELS + BINDINGS, key=len, reverse=True)
+CORE = {"DW watchdog","root expansion","boot partition","ZFS hostid","no failed services","Rockchip driver bindings","online CPU count",
+        "cpufreq clusters","thermal sensors","lan bridge","wan bridge","vmbr0 management IPv4",
+        "vmbr1 no host address","WAN host input guard","WAN bridge input guard","KVM device",
+        "Wi-Fi interface","Bluetooth controller","HDMI connector","DDR PMU","HDMI CEC controller",
+        "lan NIC","wan NIC","lan PCIe Gen2 x1","wan PCIe Gen2 x1","lan no host address","wan no host address"}
+PROFILES = ("turbo","open","stock","bsp")
+
+def read(path):
+    try:
+        return Path(path).read_text(errors="replace").rstrip("\n\0")
+    except OSError:
+        return ""
+
+def number(path, lo=0, hi=10**12):
+    val = read(path)
+    if re.fullmatch(r"-?[0-9]{1,14}",val) and lo <= int(val) <= hi:
+        return int(val)
+    return None
+
+def enum(value, choices):
+    return value if value in choices else None
+
+def parse(log):
+    # Retain only exact, known test names, never their output, addresses, host
+    # names, serials, keys, tokens, wireless identifiers, or command lines.
+    results = {}
+    for line in log.splitlines():
+        m = re.match(r"^\[(OK|FAIL|SKIP)\] (.+)$",line)
+        if not m:
+            continue
+        for name in NAMES:
+            if m[2] == name or m[2].startswith(name+" "):
+                if results.get(name) != "FAIL":
+                    results[name]=m[1]
+                break
+    return results
+
+def inventory(root):
+    sysfs = root/"sys"
+    ports = {}
+    for name in PORTS:
+        p=sysfs/"class/net"/name
+        ports[name] = {
+            "carrier": number(p/"carrier",0,1),
+            "link_Mbps": number(p/"speed",0,2500),
+            "rx_queues": len(list((p/"queues").glob("rx-[0-9]*"))),
+            "tx_queues": len(list((p/"queues").glob("tx-[0-9]*"))),
+            "rx_errors": number(p/"statistics/rx_errors"),
+            "tx_errors": number(p/"statistics/tx_errors"),
+        }
+    mem = re.search(r"^MemTotal:\s+(\d{1,9}) kB",read(root/"proc/meminfo"),re.M)
+    boot = read(root/"proc/cmdline")
+    prof = re.search(r"\br76s\.profile=(\w+)",boot)
+    paths=sorted((sysfs/"devices/system/cpu/cpufreq").glob("policy[0-9]*"))
+    policies = [{
+        "governor": enum(read(p/"scaling_governor"),("schedutil","performance","ondemand","powersave")),
+        "cur_kHz": number(p/"scaling_cur_freq",0,4000000),
+        "max_kHz": number(p/"scaling_max_freq",0,4000000),
+        "opp_max_kHz": number(p/"cpuinfo_max_freq",0,4000000),
+    } for p in paths]
+    kernel=enum(read(root/"proc/sys/kernel/osrelease"),MONITOR["CHANNELS"])
+    try:
+        temps=MONITOR["temperatures"](sysfs/"class/thermal",kernel)
+    except ValueError:
+        temps={}
+    memory=[]
+    mount=re.search(r"^\d+ \d+ (\d+:\d+) / / ",read(root/"proc/self/mountinfo"),re.M)
+    for disk in sorted((sysfs/"block").glob("mmcblk[0-9]")):
+        sectors=number(disk/"size")
+        dev=disk/"device"
+        partition=read(disk/(disk.name+"p2")/"dev")
+        memory.append({"type":enum(read(dev/"type"),("SD","MMC")),
+                       "MiB":sectors//2048 if sectors else None,
+                       "cmdq":number(dev/"cmdq_en",0,1),
+                       "root":partition==mount[1] if mount else None})
+    return {"edition":enum(read(root/"etc/r76s/edition"),("debian","pve")),
+            "kernel":kernel,"image_revision":number(root/"etc/r76s/image-revision",1,999),
+            "profile":enum(prof[1],PROFILES) if prof else None,
+            "memory_MiB":int(mem[1])//1024 if mem else None,
+            "cpu":policies,"driver_clocks":MONITOR["clocks"](sysfs),
+            "temperature_mC":temps,"hottest_mC":max(temps.values(),default=None),
+            "disks":memory,"ports":ports}
+
+def required(edition,profile,full):
+    want=set(CORE)
+    if edition=="pve":
+        want.update(("PVE services","PVE HTTPS","PVE standalone","pmxcfs"))
+    if profile in ("turbo","open"):
+        want.add("Cooluc OPP exposed")
+    if full:
+        want.update(("KVM guest","ZFS version","GStreamer ONNX"))
+        if profile!="bsp":
+            want.add("Panfrost GLES2")
+        if profile in ("turbo","bsp"):
+            want.update(("RKNN core 0 and 1","HEVC dimensions and frame count",
+                         "MPP HEVC decode","MPP VP9 decode","MPP AV1 decode"))
+        else:
+            want.update(("Rocket memory","V4L2 pixel integrity"))
+        if profile!="stock":
+            want.update(("MPP H.264 encode","MPP JPEG decode"))
+    return want
+
+def checked(value,low,high):
+    if type(value) not in (float,int) or not low<=value<=high:
+        raise ValueError("unexpected measurement")
+    return value
+
+def cpu_summary(data,kernel):
+    if data["kernel"]!=kernel or data["source"]!="PERF_COUNT_HW_CPU_CYCLES" or len(data["results"])!=8:
+        raise ValueError("invalid PMU source or topology")
+    rows=[]
+    for i,entry in enumerate(data["results"]):
+        if type(entry["cpu"]) is not int or entry["cpu"]!=i or len(entry["samples"])!=5:
+            raise ValueError("missing PMU samples")
+        row={k:checked(entry[k],1,4_000_000_000) for k in ("pmu_min_Hz","pmu_median_Hz","pmu_max_Hz")}
+        if not row["pmu_min_Hz"]<=row["pmu_median_Hz"]<=row["pmu_max_Hz"]:
+            raise ValueError("invalid PMU range")
+        state=entry["samples"][-1]["after"]
+        for name in ("driver_Hz","scaling_Hz","limit_Hz"):
+            row[name]=None if state[name] is None else checked(state[name],1,4_000_000_000)
+        rows.append(dict(row,cpu=i,peak_mC=checked(entry["peak_mC"],-40000,82000)))
+    return rows
+
+def ddr_summary(data,kernel):
+    if (data["schema"]!=1 or data["kernel"]!=kernel or data["source"]!="rockchip_ddr"
+            or data["active_channels"]!=2 or data["requirements_met"] is not True):
+        raise ValueError("unexpected DDR measurement")
+    avg=data["average"]
+    record={ch:{name:checked(avg[ch][name],0,32768) for name in ("read_MiB_s","write_MiB_s","sum_MiB_s")}
+            for ch in ("channel0","channel1","combined")}
+    for ch,row in record.items():
+        if row["sum_MiB_s"]<=0 or abs(row["read_MiB_s"]+row["write_MiB_s"]-row["sum_MiB_s"])>0.003:
+            raise ValueError("inconsistent channel traffic")
+    if abs(record["combined"]["sum_MiB_s"]-sum(record[c]["sum_MiB_s"] for c in ("channel0","channel1")))>0.003:
+        raise ValueError("inconsistent DDR traffic")
+    return record
+
+def measure(state):
+    # Use only allow-listed numeric fields. Never echo command output or diagnostics.
+    state["measurements"]={}
+    for key,args,select in (
+            ("ddr_baseline",["r76s-ddr","--seconds","2","--require-both"],ddr_summary),
+            ("cpu_cycles",["r76s-cycles","--samples","5"],cpu_summary)):
+        try:
+            command=["/usr/local/sbin/"+args[0],*args[1:],"--json"]
+            p=subprocess.run(command,stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE,timeout=60,check=True,
+                             env={"PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","LANG":"C.UTF-8"})
+            state["measurements"][key]=select(json.loads(p.stdout),state["kernel"])
+        except (subprocess.SubprocessError,OSError,ValueError,KeyError,IndexError,TypeError,OverflowError):
+            state["failed"].append(key)
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--full",action="store_true",help="run r76s-check with its standard KVM and hardware workloads")
+    ap.add_argument("--measure",action="store_true",help="also record two-channel memory traffic and short per-CPU PMU samples")
+    opts=ap.parse_args()
+    ids=read("/proc/device-tree/compatible").split("\0")
+    if not (os.geteuid()==0 and "rockchip,rk3576" in ids and
+            set(ids) & {"friendlyarm,nanopi-r76s","friendlyelec,nanopi-r76s"}):
+        raise SystemExit("Stopped: R76S board and root required")
+    state=inventory(Path("/"))
+    if not all(state[k] for k in ("profile","kernel","edition")):
+        raise SystemExit("Stopped: unknown R76S release or boot profile")
+    if opts.full and (state["hottest_mC"] is None or state["hottest_mC"]>=85000):
+        raise SystemExit("Stopped: missing temperature or hot at start")
+    try:
+        p=subprocess.run(["/usr/local/sbin/r76s-check"]+([] if opts.full else ["--quick"]),
+                         stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                         text=True,errors="replace",timeout=1200,check=False,
+                         env={"PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","LANG":"C.UTF-8","HOME":"/root"})
+    except (OSError,subprocess.TimeoutExpired):
+        raise SystemExit("Stopped: could not complete r76s-check")
+    results=parse(p.stdout)
+    missing=sorted(k for k in required(state["edition"],state["profile"],opts.full)
+                   if results.get(k) in (None,"SKIP"))
+    state["mode"]="full" if opts.full else "quick"
+    state["failed"]=sorted(k for k,v in results.items() if v=="FAIL")
+    state["missing_checks"]=missing
+    state["checks"]=results
+    state["check_exit"]=p.returncode
+    if opts.measure:
+        current=inventory(Path("/"))
+        if current["hottest_mC"] is None or current["hottest_mC"]>=82000:
+            state["failed"].append("measurement thermal guard")
+        else:
+            measure(state)
+    after=inventory(Path("/"))
+    state["temperature_after_mC"]=after["temperature_mC"]
+    state["hottest_after_mC"]=after["hottest_mC"]
+    if after["hottest_mC"] is None and "thermal sensors" not in state["failed"]:
+        state["failed"].append("thermal sensors")
+    print(json.dumps(state,sort_keys=True,indent=2))
+    return int(bool(state["failed"] or missing or p.returncode))
+
+if __name__=="__main__":
+    sys.exit(main())

@@ -1,0 +1,576 @@
+#!/usr/bin/python3
+"""Per-core R76S CPU numerical checks, wake locations, PMU groups and thermal supervision."""
+import argparse
+import contextlib
+import ctypes as ct
+import datetime
+import fcntl
+import functools
+import hashlib
+import json
+import multiprocessing as mp
+import os
+from pathlib import Path
+import re
+import resource
+import runpy
+import signal
+import statistics
+import struct
+import subprocess as sp
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+BIN = Path("/usr/local/libexec/r76s") if HERE == Path("/usr/local/sbin") else HERE
+CUTOFF = 82000
+PREF = Path("/proc/sys/kernel/sched_r76s_big_first")
+SEEDS = (19, 287, 1999, 42299)
+ROUNDS = 32
+LENGTH = 256
+MASK64 = (1 << 64) - 1
+
+
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def load(name):
+    return runpy.run_path(str(HERE / ("r76s-" + name)))
+
+
+class Result(ct.Structure):
+    _fields_ = [("integer", ct.c_int32 * LENGTH), ("real", ct.c_float * LENGTH),
+                ("bad_round", ct.c_int32), ("bad_index", ct.c_int32), ("expected", ct.c_int32)]
+
+
+@functools.lru_cache(maxsize=16)
+def reference(seed, rounds):
+    values = []
+    for i in range(1024):
+        v = (seed*0x85157af5 + i*0x9e3779b9) % 2**32
+        values.append(((v ^ (v >> 16))*0x85ebca6b % 2**32 >> 24) - 128)
+    result = []
+    for i in range(16):
+        row = ((i+rounds-1) % 16) * 32
+        sign = -1 if (i+rounds-1) % 2 else 1
+        for j in range(16):
+            result.append(sign*sum(values[row+k]*values[512+16*k+j] for k in range(32)))
+    return tuple(result), tuple(v/256 for v in result)
+
+
+class Engine:
+    def __init__(self, binary):
+        self.call = ct.CDLL(str(binary)).r76s_cpu_batch
+        self.call.restype = ct.c_int
+        self.call.argtypes = [ct.c_int, ct.c_uint32, ct.c_int, ct.POINTER(Result)]
+        self.result = Result()
+        self.references = {seed: reference(seed, ROUNDS) for seed in SEEDS}
+
+    def batch(self, cpu, index):
+        seed = SEEDS[index % len(SEEDS)]
+        result = self.result
+        rc = self.call(cpu, seed, ROUNDS, ct.byref(result))
+        # Deliberately not ValueError. The cycles helper may retry an interrupted
+        # measurement but must never retry or hide numerical or affinity errors.
+        if rc == 1:
+            j = result.bad_index
+            raise RuntimeError(f"CPU{cpu} seed={seed} round={result.bad_round} output={j} "
+                               f"expected={result.expected} int={result.integer[j]} fp32={result.real[j]}")
+        if rc != 0:
+            raise RuntimeError(f"CPU{cpu} numerical helper or binding failure {rc}")
+        integer, real = self.references[seed]
+        if tuple(result.integer) != integer or tuple(result.real) != real:
+            raise RuntimeError(f"CPU{cpu} independent Python reference mismatch for seed {seed}")
+
+
+def work(batches, ns):
+    check(batches > 0 and ns > 0, "No numerical samples")
+    return dict(batches=batches, verified_values=batches*ROUNDS*2*LENGTH,
+                python_reference_values=batches*2*LENGTH, batches_per_s=round(batches*1e9/ns, 3))
+
+
+def instruction_fd(cpu, leader, cycles):
+    # PERF_TYPE_HARDWARE / PERF_COUNT_HW_INSTRUCTIONS. Match the existing
+    # task-local cycles leader, read both enabled and actually running times.
+    data = struct.pack("<II5Q16x", 0, 64, 1, 0, 0, cycles["TIME_ENABLED"] | cycles["TIME_RUNNING"], 0)
+    attr = ct.create_string_buffer(data, 64)
+    call = ct.CDLL(None, use_errno=True).syscall
+    call.restype = ct.c_long
+    call.argtypes = (ct.c_long, ct.c_void_p, ct.c_int, ct.c_int, ct.c_int, ct.c_ulong)
+    fd = call(cycles["PERF_EVENT_OPEN"], ct.byref(attr), 0, cpu, leader, cycles["CLOEXEC"])
+    if fd < 0:
+        n = ct.get_errno()
+        raise OSError(n, f"CPU{cpu} instruction event unavailable ({os.strerror(n)})")
+    return fd
+
+
+def pmu_result(cycles, counts, instructions, elapsed, ms, calls):
+    check(ms*900000 <= elapsed <= ms*1100000, "PMU sample duration out of range")
+    data = cycles["calculate"](counts, elapsed)
+    check(len(instructions) == 24, "Missing instruction sample")
+    n, enabled, running = struct.unpack("<3Q", instructions)
+    check(n > 0 and 0 < running <= enabled and 100*running >= 98*enabled, "Inactive instruction counter")
+    for a, b in ((enabled, data["enabled_ns"]), (running, data["running_ns"])):
+        check(abs(a-b)*100 <= b, "Inconsistent PMU group windows")
+    data.update(instructions=n, instructions_running_ns=running, instructions_enabled_ns=enabled,
+                ipc=round(n/data["cycles"], 6), **work(calls, elapsed))
+    return data
+
+
+def task_sample(engine, cycles, cpu, ms):
+    with contextlib.ExitStack() as stack:
+        leader = cycles["open_counter"](cpu)
+        stack.callback(os.close, leader)
+        member = instruction_fd(cpu, leader, cycles)
+        stack.callback(os.close, member)
+        count = 0
+        clock = time.CLOCK_MONOTONIC_RAW
+        start = time.clock_gettime_ns(clock)
+        fcntl.ioctl(leader, cycles["ENABLE"], 1)  # PERF_IOC_FLAG_GROUP
+        try:
+            end = start + ms*1000000
+            while time.clock_gettime_ns(clock) < end:
+                engine.batch(cpu, count)
+                count += 1
+        finally:
+            fcntl.ioctl(leader, cycles["DISABLE"], 1)
+        elapsed = time.clock_gettime_ns(clock)-start
+        if os.sched_getaffinity(0) != {cpu}:
+            raise RuntimeError("Per-core affinity changed")
+        return pmu_result(cycles, os.read(leader, 24), os.read(member, 24), elapsed, ms, count)
+
+
+def serial(engine, cycles, cpu, samples, guard):
+    initial = os.sched_getaffinity(0)
+
+    def read(core):
+        t, clocks = guard.sample()
+        return dict(peak_mC=max(t.values()), zones_mC=t, **clocks["policy4" if core >= 4 else "policy0"])
+
+    def measure(core, ms):
+        return task_sample(engine, cycles, core, ms)
+    data = cycles["run_cpu"](cpu, samples, read, measure)
+    check(os.sched_getaffinity(0) == initial, "Caller affinity not restored")
+    values = data["samples"]
+    observations = [s[key] for s in values for key in ("before", "after")]
+    initial = observations[0]["zones_mC"]
+    data["peak_minus_first_mC"] = {zone: max(x["zones_mC"][zone] for x in observations)-temp
+                                   for zone, temp in initial.items()}
+    reported = [x["driver_Hz"] for x in observations if x["driver_Hz"] is not None]
+    data["median_driver_Hz"] = int(statistics.median(reported)) if reported else None
+    data.update(median_ipc=statistics.median(s["ipc"] for s in values),
+                median_verified_batches_s=statistics.median(s["batches_per_s"] for s in values),
+                verified_values=sum(s["verified_values"] for s in values))
+    return data
+
+
+@functools.lru_cache(maxsize=8)
+def schedule_reference(steps):
+    value = 0x27ed44d6b16ca021
+    for _ in range(steps):
+        value ^= value >> 12
+        value ^= (value << 25) & MASK64
+        value ^= value >> 27
+        value = value*0x2545f4914f6cdd1d & MASK64
+    return f"{value:016x}"
+
+
+def validate_schedule(row, cpus, samples, iterations, pause, rotate):
+    check((row.get("samples"), row.get("work"), row.get("sleep_us"), row.get("rotate")) ==
+          (samples, iterations, pause, rotate), "Scheduler command mismatch")
+    check(row.get("value") == schedule_reference(samples*iterations), "Scheduler workload mismatch")
+    check(0 < row["slowest_ns"] <= row["work_ns"] <= row["elapsed_ns"] and
+          row["elapsed_ns"] >= samples*pause*1000, "Invalid scheduler sample timing")
+    for field in ("start", "end"):
+        counts = row[field]
+        check(len(counts) == 8 and sum(counts) == samples and
+              all(type(v) is int and v >= 0 and (not v or i in cpus) for i, v in enumerate(counts)),
+              "Wake outside selected affinity or incomplete counters")
+        row[field+"_a72_pct"] = round(sum(counts[4:])*100/samples, 3)
+    row["cpus"] = sorted(cpus)
+    return row
+
+
+def schedule(binary, cpus, guard, rotate=0):
+    samples, iterations, pause = (24, 512, 500) if len(cpus) == 1 else (192, 512, 2000)
+    command = ["/usr/bin/taskset", "-c", ",".join(map(str, cpus)), binary,
+               *map(str, (samples, iterations, pause, rotate))]
+    check(set(cpus) <= os.sched_getaffinity(0), "Requested scheduler mask no longer available")
+    guard.sample()
+    deadline = time.monotonic()+8
+    child = sp.Popen(command, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"}, stdin=sp.DEVNULL,
+                     stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+    try:
+        while True:
+            check(time.monotonic() < deadline, "Scheduler probe timeout")
+            try:
+                output, _ = child.communicate(timeout=0.08)
+                break
+            except sp.TimeoutExpired:
+                guard.sample()
+        check(child.returncode == 0, "Scheduler probe failed")
+        return validate_schedule(json.loads(output), cpus, samples, iterations, pause, rotate)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2)
+        child.stdout.close()
+        child.stderr.close()
+
+
+def preference(cpus, policy, natural, rotated, requirement):
+    mixed = min(cpus) < 4 <= max(cpus)
+    lowest = min(natural["start_a72_pct"], rotated["start_a72_pct"])
+    result = dict(sysctl=policy, mixed_cores=mixed, natural=natural, released_after_rotation=rotated,
+                  a72_majority=(lowest > 50) if mixed else None, required_a72_pct=requirement)
+    if requirement is not None:
+        check(mixed and policy == 1 and lowest >= requirement, "Requested big-core wake percentage not reached")
+    return result
+
+
+def parallel_child(engine, cpu, connection, parent):
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        libc = ct.CDLL(None)
+        check(libc.prctl(1, signal.SIGKILL, 0, 0, 0) == 0 and os.getppid() == parent,
+              "CPU supervisor missing")
+        check(cpu in os.sched_getaffinity(0), "CPU outside child affinity")
+        os.sched_setaffinity(0, {cpu})
+        engine.batch(cpu, 0)
+        connection.send(("ready", cpu))
+        start, duration = connection.recv()
+        time.sleep(max(0, (start-time.monotonic_ns())/1e9))
+        t0 = time.monotonic_ns()
+        active = time.thread_time_ns()
+        calls = 0
+        while time.monotonic_ns() < start+duration:
+            engine.batch(cpu, calls)
+            calls += 1
+        active = time.thread_time_ns()-active
+        t1 = time.monotonic_ns()
+        check(os.sched_getaffinity(0) == {cpu}, "Parallel task lost affinity")
+        connection.send(("done", dict(cpu=cpu, start_delay_ns=t0-start, elapsed_ns=t1-t0, thread_ns=active,
+                                     **work(calls, t1-t0))))
+    except BaseException as err:
+        with contextlib.suppress(Exception):
+            connection.send(("error", str(err)))
+        raise SystemExit(1)
+    finally:
+        connection.close()
+
+
+def simultaneous(engine, cpus, seconds, guard, bench, target=parallel_child):
+    check(2 <= len(cpus) <= 8 and len(set(cpus)) == len(cpus) and 2 <= seconds <= 600,
+          "Parallel run needs 2 to 8 distinct cores and 2 to 600 seconds")
+    check(set(cpus) <= os.sched_getaffinity(0), "Parallel CPUs no longer available")
+    ctx = mp.get_context("fork")
+    pipes, children, counters = {}, {}, {}
+    duration = seconds * 10**9
+    states = []
+
+    def gather(label, deadline):
+        remaining = set(cpus)
+        received = {}
+        while remaining:
+            t = time.monotonic()
+            check(t < deadline, "CPU worker timeout")
+            zones, clocks = guard.sample()
+            if label == "done" and (not states or t-states[-1][0] >= 0.95):
+                states.append((t, zones, clocks))
+            for cpu in list(remaining):
+                if pipes[cpu].poll():
+                    tag, value = pipes[cpu].recv()
+                    if tag == "error":
+                        raise RuntimeError(f"CPU{cpu} {value}")
+                    check(tag == label and (value == cpu if label == "ready" else value["cpu"] == cpu),
+                          "CPU worker response mismatch")
+                    received[cpu] = value
+                    remaining.remove(cpu)
+                else:
+                    check(children[cpu].exitcode is None or pipes[cpu].poll(), "CPU worker exited early")
+            if remaining:
+                time.sleep(0.075)
+        return received
+
+    guard.sample()
+    try:
+        for cpu in cpus:
+            endpoint, child = ctx.Pipe()
+            pipes[cpu] = endpoint
+            p = ctx.Process(target=target, args=(engine, cpu, child, os.getpid()))
+            try:
+                p.start()
+            finally:
+                child.close()
+            children[cpu] = p
+        gather("ready", time.monotonic()+8)
+        kinds = bench["pmu_types"]()
+        for cpu in cpus:
+            counters[cpu] = bench["cycle_fd"](cpu, kinds[cpu])
+        before = bench["cycle_read"](counters)
+        start = time.monotonic_ns()+20000000
+        for pipe in pipes.values():
+            pipe.send((start, duration))
+        rows = gather("done", time.monotonic()+seconds+8)
+        after = bench["cycle_read"](counters)
+        elapsed = time.monotonic_ns()-start
+        for cpu, p in children.items():
+            p.join(1)
+            check(p.exitcode == 0, "CPU worker failure after reply")
+            row = rows[cpu]
+            check(0 <= row["start_delay_ns"] <= 250000000 and 0 < row["thread_ns"] <= row["elapsed_ns"]*1.01
+                  and duration <= row["elapsed_ns"]+row["start_delay_ns"] <= duration+500000000,
+                  "Incomplete parallel timing window")
+            check(row["batches"] > 0 and row["verified_values"] == row["batches"]*ROUNDS*2*LENGTH,
+                  "Incomplete parallel verification")
+            row["cpu_pmu"] = bench["cycle_delta"](before[cpu], after[cpu])
+            check(0.90*elapsed <= row["cpu_pmu"]["enabled_ns"] <= 1.10*elapsed, "CPU PMU timing mismatch")
+            row["thread_active_pct"] = round(row["thread_ns"]*100 / row["elapsed_ns"], 3)
+        guard.sample()
+        return dict(seconds=seconds, workers=rows, verified_values=sum(r["verified_values"] for r in rows.values()),
+                    samples=[dict(seconds=round(t-states[0][0], 4), mC=temp, clocks=clock)
+                             for t, temp, clock in states])
+    finally:
+        for fd in counters.values():
+            os.close(fd)
+        for p in children.values():
+            if p.is_alive():
+                p.terminate()
+        for p in children.values():
+            p.join(1)
+            if p.is_alive():
+                p.kill()
+                p.join(1)
+            check(not p.is_alive(), "CPU worker could not stop")
+            p.close()
+        for pipe in pipes.values():
+            pipe.close()
+
+
+def temperature_layout(channels, release):
+    if release in channels:
+        return release
+    keys = [k for k in channels if release.startswith(k+"-")]
+    check(len({tuple(channels[k]) for k in keys}) == 1, "Unknown or ambiguous thermal layout")
+    return max(keys, key=len)
+
+
+def clock_snapshot(root):
+    result = {}
+    for cluster in (0, 4):
+        name = "policy"+str(cluster)
+        path = root / name
+        fields = (path / "related_cpus").read_text().split()
+        check(fields == [str(i) for i in range(cluster, cluster+4)], "CPU policy topology mismatch")
+        row = dict(governor=(path / "scaling_governor").read_text().strip())
+        for source, key in (("cpuinfo_cur_freq", "driver_Hz"), ("scaling_cur_freq", "scaling_Hz"),
+                            ("scaling_max_freq", "limit_Hz"), ("cpuinfo_max_freq", "max_Hz")):
+            if source == "cpuinfo_cur_freq" and not (path / source).is_file():
+                row[key] = None
+                continue
+            value = int((path / source).read_text()) * 1000
+            check(0 < value <= 4000000000, "Invalid CPU frequency report")
+            row[key] = value
+        check(row["limit_Hz"] <= row["max_Hz"] and row["governor"], "Invalid CPU policy limit")
+        result[name] = row
+    return result
+
+
+class Guard:
+    def __init__(self, record, read, protection, clocks):
+        self.read = read
+        self.protection = protection
+        self.clocks = clocks
+        self.info = record
+        self.last = None
+        record.update(cutoff_mC=CUTOFF, thermal_samples=0, peak_mC={}, minimum_mC={}, peak_cooling_state={},
+                      minimum_limit_Hz={}, maximum_reported_Hz={})
+
+    def sample(self, force=False):
+        info = self.info
+        now = time.monotonic()
+        if force or self.last is None or now-self.last >= 1:
+            snap = self.protection()
+            self.last = now
+            info["protection_latest"] = snap
+            if not snap["ok"] or len(snap["channels"]) != 6:
+                raise RuntimeError("Cooling configuration, trip point or thermal policy invalid")
+            states = info["peak_cooling_state"]
+            for channel in snap["channels"]:
+                if not -20000 < channel["temp_mC"] < CUTOFF:
+                    raise RuntimeError("Invalid temperature or 82 C cutoff in protection snapshot")
+                for item in channel["controls"]:
+                    key = item["target"]
+                    states[key] = max(states.get(key, 0), item["state"])
+        temp = self.read()
+        if len(temp) != 6 or "bigcore-thermal" not in temp or not (
+                {"littlecore-thermal", "little-core-thermal"} & temp.keys()):
+            raise RuntimeError("Thermal sensor missing")
+        if "initial_mC" not in info:
+            info["initial_mC"] = temp.copy()
+        if temp.keys() != info["initial_mC"].keys():
+            raise RuntimeError("Thermal identity changed")
+        info["last_mC"] = temp.copy()
+        info["thermal_samples"] += 1
+        for key, val in temp.items():
+            info["peak_mC"][key] = max(info["peak_mC"].get(key, val), val)
+            info["minimum_mC"][key] = min(info["minimum_mC"].get(key, val), val)
+        if not -20000 < min(temp.values()) <= max(temp.values()) < CUTOFF:
+            raise RuntimeError("Invalid temperature or 82 C cutoff")
+        policies = self.clocks()
+        if "initial_policies" not in info:
+            info["initial_policies"] = policies
+        for name, values in policies.items():
+            limit = values["limit_Hz"]
+            seen = values["driver_Hz"] or values["scaling_Hz"]
+            info["minimum_limit_Hz"][name] = min(info["minimum_limit_Hz"].get(name, limit), limit)
+            info["maximum_reported_Hz"][name] = max(info["maximum_reported_Hz"].get(name, seen), seen)
+        return temp, policies
+
+    def finish(self):
+        self.sample(True)
+        data = self.info
+        data["peak_minus_start_mC"] = {k: data["peak_mC"][k]-v for k, v in data["initial_mC"].items()}
+        data["end_minus_start_mC"] = {k: data["last_mC"][k]-v for k, v in data["initial_mC"].items()}
+        data["changed"] = {k: data["peak_mC"][k] != data["minimum_mC"][k] for k in data["initial_mC"]}
+        data["lower_limit_seen"] = {
+            k: data["minimum_limit_Hz"][k] < v["limit_Hz"] for k, v in data["initial_policies"].items()}
+
+
+def eligible(pin, root, allowed, requested):
+    cpu = pin["board"](root)
+    online = pin["cpus"]((cpu / "online").read_text().strip())
+    isolated = pin["text"](cpu / "isolated")
+    unavailable = pin["cpus"](isolated) if isolated else set()
+    config = root / "etc/r76s/irq.conf"
+    if config.is_file():
+        unavailable |= pin["settings"](config.read_text())[1]
+    pool = (allowed & online) - unavailable
+    chosen = pin["cpus"](requested) if requested is not None else pool
+    check(chosen and chosen <= pool, "Requested CPU offline, isolated, reserved or outside caller affinity")
+    order = [i for i in (4, 5, 6, 7, 0, 1, 2, 3) if i in chosen]
+    return order, sorted(unavailable)
+
+
+def scheduler_setting():
+    if not PREF.exists():
+        return None
+    value = int(PREF.read_text())
+    check(value in (0, 1), "Unexpected big-first policy setting")
+    return value
+
+
+def board(args, record):
+    check(os.uname().machine == "aarch64" and os.geteuid() == 0, "R76S ARM64 host root required")
+    check(os.sched_getscheduler(0) == os.SCHED_OTHER, "Run as an ordinary fair-scheduled task")
+    affinity = os.sched_getaffinity(0)
+    pin = load("pin")
+    cpus, reserved = eligible(pin, Path("/"), affinity, args.cpus)
+    check(args.parallel_seconds is None or len(cpus) >= 2, "Select 2 or more CPUs for parallel operation")
+    check(args.require_big_pct is None or min(cpus) < 4 <= max(cpus), "Select both CPU families for wake threshold")
+    match = re.search(r"(?:^|\s)r76s\.profile=(stock|open|turbo|bsp)(?:\s|$)", Path("/proc/cmdline").read_text())
+    check(match, "Missing boot profile")
+    monitor, thermal = load("monitor"), load("thermal")
+    zone = Path("/sys/class/thermal")
+    policy_root = Path("/sys/devices/system/cpu/cpufreq")
+    release = temperature_layout(monitor["CHANNELS"], os.uname().release)
+    record.update(cpus=cpus, allowed=sorted(affinity), excluded=reserved, profile=match[1], thermal={},
+                  cpus_covered=len(cpus), cpu_capacity={}, topology={})
+    for cpu in cpus:
+        p = policy_root.parent / ("cpu" + str(cpu))
+        capacity = monitor["numeric"](p / "cpu_capacity", 1, 1024)
+        record["cpu_capacity"][cpu] = capacity
+        record["topology"][cpu] = "Cortex-A53" if cpu < 4 else "Cortex-A72"
+    guard = Guard(record["thermal"], lambda: monitor["temperatures"](zone, release),
+                  lambda: thermal["snapshot"](zone, release, match[1]), lambda: clock_snapshot(policy_root))
+    return guard, pin, affinity
+
+
+def run(args, report):
+    guard, pin, allowed = board(args, report)
+    guard.sample(True)
+    cpus = report["cpus"]
+    cycles, bench = load("cycles"), load("bench")
+    kinds = bench["pmu_types"]()
+    report["pmu_types"] = {c: kinds[c] for c in cpus}
+    numeric, residency = BIN / "cpu-verify-neon.so", BIN / "cpu-verify-residency"
+    report["helper_sha256"] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (numeric, residency)}
+    engine = Engine(numeric)
+    preference_enabled = scheduler_setting()
+    try:
+        first = schedule(residency, cpus, guard)
+        second = schedule(residency, cpus, guard, 1)
+        report["scheduler"] = preference(cpus, preference_enabled, first, second, None)
+        report["scheduler"]["required_a72_pct"] = args.require_big_pct
+        report["serial"] = []
+        for cpu in cpus:
+            bound = schedule(residency, [cpu], guard)
+            row = serial(engine, cycles, cpu, args.samples, guard)
+            row["wake_check"] = bound
+            report["serial"].append(row)
+        if args.parallel_seconds is not None:
+            guard.sample(True)
+            report["parallel"] = simultaneous(engine, cpus, args.parallel_seconds, guard, bench)
+        check(os.sched_getaffinity(0) == allowed, "Caller CPU mask changed")
+        check(eligible(pin, Path("/"), allowed, args.cpus)[0] == cpus, "CPU availability changed")
+        check(scheduler_setting() == preference_enabled, "Scheduler setting changed")
+        report["scheduler"] = preference(cpus, preference_enabled, first, second, args.require_big_pct)
+    finally:
+        guard.finish()
+    mixed = report["scheduler"]["mixed_cores"]
+    if mixed and (preference_enabled != 1 or not report["scheduler"]["a72_majority"]):
+        report["status"] = "partial"
+    else:
+        report["status"] = "passed"
+
+
+def interrupted(number, _frame):
+    raise InterruptedError("Signal or timeout " + str(number))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cpus", help="Subset of caller's non-reserved CPUs, e.g. 0,4 or 4-7")
+    parser.add_argument("--samples", choices=(3, 5, 7, 9), type=int, default=3, help="80 ms PMU samples per core")
+    parser.add_argument("--parallel-seconds", type=int, help="Explicit 2-600 second simultaneous run")
+    parser.add_argument("--require-big-pct", type=int, help="Require 1-100 percent A72 wakes in both mixed cases")
+    parser.add_argument("--out", type=Path, help="New JSON report, default stdout")
+    args = parser.parse_args()
+    check(args.parallel_seconds is None or 2 <= args.parallel_seconds <= 600, "Parallel seconds must be 2 to 600")
+    check(args.require_big_pct is None or 1 <= args.require_big_pct <= 100, "Percentage must be 1 to 100")
+    if args.out is not None:
+        check(args.out.parent.is_dir() and not args.out.exists() and not args.out.is_symlink(), "Use a new report path")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
+        signal.signal(sig, interrupted)
+    report = dict(schema=1, status="failed", kernel=os.uname().release, samples=args.samples,
+                  parallel_seconds=args.parallel_seconds, utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
+    start = time.monotonic()
+    with (args.out.open("x") if args.out is not None else contextlib.nullcontext(sys.stdout)) as output:
+        signal.alarm(60 + (args.parallel_seconds or 0))
+        try:
+            run(args, report)
+        except (Exception, KeyboardInterrupt) as err:
+            report.update(status="failed", reason=str(err))
+        finally:
+            signal.alarm(0)
+            report["elapsed_s"] = round(time.monotonic()-start, 6)
+            json.dump(report, output, indent=2, allow_nan=False)
+            output.write("\n")
+    if args.out:
+        print(report["status"], "cores", report.get("cpus"), "peak mC",
+              max(report.get("thermal", {}).get("peak_mC", {}).values(), default=None), "report", args.out)
+    if "reason" in report:
+        print("Stopped", report["reason"], file=sys.stderr)
+    return {"passed": 0, "partial": 2, "failed": 1}[report["status"]]
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, OSError) as exc:
+        sys.exit("Stopped: " + str(exc))

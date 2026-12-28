@@ -1,0 +1,56 @@
+#!/bin/bash
+set -euo pipefail
+cd /build
+dest=/build/stage/$1
+ver=$(<"$dest/version")
+headers=$dest/usr/src/linux-headers-$ver
+tree=$dest/lib/modules/$ver
+test "$(readlink "$tree/build")" == "/usr/src/linux-headers-$ver"
+test "$(cat "$headers/include/config/kernel.release")" == "$ver"
+test -s "$headers/Module.symvers"
+cmp "$dest/boot/config-$ver" "$headers/.config"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+# Check unknown symbols against both vmlinux and peer modules.
+depmod -a -e -F "$dest/boot/System.map-$ver" -b "$dest" "$ver" 2>"$tmp/deps"
+if [[ -s "$tmp/deps" ]]; then cat "$tmp/deps"; exit 1; fi
+args=(-d "$dest" -S "$ver")
+mods=(r8125 r76s_msi arm_cci_pmu r8169 rtw88_8822cs hci_uart vhost_net virtio_scsi panfrost softdog dw_wdt krb5 krb5enc camellia_generic libceph ceph rbd)
+if [[ $1 == lts ]]; then
+    mods+=(rknpu rga3 rk_vcodec rk3576_crypto rocket rockchip-vdec spidev)
+    modinfo -b "$dest" -k "$ver" -F alias spidev |grep -F 'Crockchip,spidev'
+else
+    mods+=(bifrost_kbase)
+fi
+for m in "${mods[@]}"; do
+    file=$(modinfo -b "$dest" -k "$ver" -F filename "$m")
+    echo "$m $file"
+    if [[ $file != "(builtin)" ]]; then
+        test -s "$file"
+        [[ $(modinfo -F vermagic "$file") == "$ver "* ]]
+    fi
+    modprobe "${args[@]}" --show-depends "$m" >/dev/null
+done
+modinfo -b "$dest" -k "$ver" -F version r8125 |grep '^9.016.01'
+modinfo -b "$dest" -k "$ver" -F alias r8125 | grep -i 'v000010ECd00008125'
+modinfo -b "$dest" -k "$ver" -F description r76s_msi | grep -F 'NanoPi R76S dual RTL8125 DesignWare MSI parent steering'
+cmp /repo/build/r76s-msi/r76s_msi.c "/build/src/r76s-msi-$1/r76s_msi.c"
+cat >"$tmp/verify.c" <<'EOF'
+#include <linux/module.h>
+#include <linux/init.h>
+static int __init verify_init(void) { return 0; }
+static void __exit verify_exit(void) { }
+module_init(verify_init);
+module_exit(verify_exit);
+MODULE_DESCRIPTION("R76S external build verification");
+MODULE_LICENSE("GPL");
+EOF
+echo 'obj-m := verify.o' >"$tmp/Makefile"
+make -j2 ARCH=arm64 -C "$headers" M="$tmp" modules
+[[ $(modinfo -F vermagic "$tmp/verify.ko") == "$ver "* ]]
+echo "$ver external driver build passed"
+profiles=(turbo open stock)
+[[ $1 != bsp ]] || profiles=(bsp)
+for profile in "${profiles[@]}"; do
+    PYTHONDONTWRITEBYTECODE=1 /repo/tests/driver-map.py "$profile"
+done

@@ -1,0 +1,6 @@
+# Sourced by dhclient-script after the address has been installed.
+case "${interface:-}:${reason:-}" in
+    vmbr0:BOUND|vmbr0:RENEW|vmbr0:REBIND|vmbr0:REBOOT|vmbr0:TIMEOUT)
+        /usr/local/libexec/r76s/pve-host || :
+        ;;
+esac

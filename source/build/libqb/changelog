@@ -1,0 +1,6 @@
+libqb (2.0.8-2+b1+r76s1) trixie; urgency=medium
+
+  * Scope the internal expired timer count to its event loop.
+    Keep concurrent pmxcfs IPC and cluster timers independent.
+
+ -- R76S local build <build@r76s.invalid>  Sat, 26 Dec 2026 23:34:00 +0000

@@ -1,0 +1,98 @@
+#!/bin/bash
+# Rebuild only the V4L2 plugin. Do not install development packages in a master.
+set -euo pipefail
+cd /repo
+dir=/build/r13-vdec
+base=/build/rootfs/base
+files=/repo/build/rk3576-vdec
+upstream=1.26.2-3+deb13u4
+revision=$upstream+0r76s1
+pkg=gstreamer1.0-plugins-bad
+[[ $(dpkg --print-architecture) == arm64 && -f $base/.ready && -f $base/usr/sbin/policy-rc.d ]]
+mkdir -p "$dir"
+exec 8>"$dir/build.lock"
+flock -n 8 || { echo "Another V4L2 build is running" >&2; exit 1; }
+diff -u "$files/sources.lock" <(awk '$2 ~ /^(gst-plugins-bad1.0|gstreamer1.0-plugins-bad)_/ {print}' config/sources.lock)
+(cd work/downloads; awk '{print $1"  "$2}' "$files/sources.lock" | sha256sum --strict -c -)
+inputs() {
+    sha256sum build/rk3576-vdec/{build-plugin,gst-hevc-crop.patch,sources.lock} \
+        scripts/vdec-build tests/vdec-dmabuf.c
+}
+if [[ -s $dir/stage/SHA256SUMS ]] && cmp -s "$dir/stage/INPUTS.sha256" <(inputs) &&
+   (cd "$dir/stage"; sha256sum --strict -c SHA256SUMS); then
+    echo 'PASS verified cached V4L2 package and DMA-BUF probe'
+    exit 0
+fi
+work=$(mktemp -d "$dir/.build.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+root=$work/root
+stage=$work/stage
+mkdir "$stage"
+inputs >"$stage/INPUTS.sha256"
+cp -a --reflink=auto "$base" "$root"
+cp -L /etc/resolv.conf "$root/etc/resolv.conf"
+src=$root/var/tmp/r76s-vdec
+mkdir "$src"
+cp "$files/build-plugin" tests/vdec-dmabuf.c "$src/"
+dpkg-source -x "work/downloads/gst-plugins-bad1.0_${upstream}.dsc" "$src/src"
+(
+    cd "$src/src"
+    target=sys/v4l2codecs/gstv4l2codech265dec.c
+    echo "0aa4133c922d4a552ed4cec1bdfcf084aa1613c427318ff44bffb87d34a79b93  $target" | sha256sum --strict -c -
+    git apply --whitespace=error "$files/gst-hevc-crop.patch"
+    echo "508ba6a20401f64fa3a7f92e3819f3874da42294c64a62df1913160b08d7f01f  $target" | sha256sum --strict -c -
+)
+# All bind mounts disappear on child exit, including failure.
+unshare --mount --uts --pid --fork --kill-child --mount-proc /bin/bash -se -- "$root" <<'IN'
+set -euo pipefail
+root=$1
+mount --make-rprivate /
+mount -t proc proc "$root/proc"
+mount --bind /sys "$root/sys"
+mount -o remount,bind,ro "$root/sys"
+mount --bind /dev "$root/dev"
+mount -t devpts devpts "$root/dev/pts" -o newinstance,ptmxmode=0666,mode=620,gid=5
+mount -t tmpfs tmpfs "$root/run"
+mkdir -p "$root/run/lock"
+exec chroot "$root" /usr/bin/env -i DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 \
+    HOME=/root SYSTEMD_OFFLINE=1 PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+    /bin/bash /var/tmp/r76s-vdec/build-plugin
+IN
+plugin=usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstv4l2codecs.so
+deb="${pkg}_${revision}_arm64.deb"
+dpkg-deb -R "work/downloads/${pkg}_${upstream}_arm64.deb" "$work/deb"
+(
+    cd "$work/deb"
+    md5sum --strict --quiet -c DEBIAN/md5sums
+    echo "607ea40f4692eb25a6fee0ccdd815957b4fac4728562b478ba4efbed4103ced4  $plugin" | sha256sum --strict -c -
+    old=$(stat -c%s "$plugin")
+    install -m644 "$src/libgstv4l2codecs.so" "$plugin"
+    new=$(stat -c%s "$plugin")
+    md5=$(md5sum "$plugin" | cut -d ' ' -f1)
+    sed -i "\\|  $plugin\$|s/^[[:xdigit:]]\{32\}/$md5/" DEBIAN/md5sums
+    md5sum --strict --quiet -c DEBIAN/md5sums
+    size=$(awk '/^Installed-Size:/ {print $2}' DEBIAN/control)
+    size=$((size + (new + 1023) / 1024 - (old + 1023) / 1024))
+    sed -i -e "s/^Version:.*/Version: $revision/" \
+        -e "s/^Installed-Size:.*/Installed-Size: $size/" \
+        -e 's/^Maintainer: /Maintainer: R76S image builder <root@localhost>\nX-Original-Maintainer: /' DEBIAN/control
+)
+export SOURCE_DATE_EPOCH=1798070400
+dpkg-deb --root-owner-group --threads-max=2 -Zxz -z6 --build "$work/deb" "$stage/$deb"
+[[ $(dpkg-deb -f "$stage/$deb" Version) == "$revision" ]]
+dpkg --compare-versions "$revision" gt "$upstream"
+dpkg --compare-versions "$revision" lt 1.26.2-3+deb13u5
+install -m755 "$src/vdec-dmabuf" "$stage/"
+install -m644 "$src/build-packages.tsv" "$stage/"
+(cd "$work/deb"; sha256sum "$plugin" "${plugin%/*}/libgstonnx.so") >"$stage/PLUGINS.sha256"
+(
+    cd "$stage"
+    sha256sum "$deb" vdec-dmabuf build-packages.tsv INPUTS.sha256 PLUGINS.sha256 >SHA256SUMS
+    sha256sum --strict -c SHA256SUMS
+    cat PLUGINS.sha256
+)
+if [[ -e $dir/stage ]]; then
+    mv "$dir/stage" "$dir/stage-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+fi
+mv "$stage" "$dir/stage"
+echo "PASS $pkg $revision and DMA-BUF verifier"

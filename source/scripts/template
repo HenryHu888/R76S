@@ -1,0 +1,65 @@
+#!/bin/bash
+# Local arm64 CT template with no shared identities or password.
+set -euo pipefail
+cd /build/rootfs
+base=$PWD/ct
+if [[ ${1:-} == --repack ]]; then
+    # Repack the existing clean CT tree without refreshing apt, or mutating the input.
+    [[ $# == 1 && -f $base/etc/debian_version && -f $base/etc/machine-id && ! -s $base/etc/machine-id ]]
+    [[ ! -e $base/usr/sbin/policy-rc.d && ! -e $base/root/.ssh/authorized_keys ]]
+    scratch=$(mktemp -d /build/tests/ct-pack.XXXXXXXX)
+    trap 'rm -rf -- "$scratch"' EXIT
+    cp -a --reflink=always "$base" "$scratch/root"
+    base=$scratch/root
+    test -z "$(chroot "$base" dpkg --audit)"
+    test "$(chroot "$base" passwd -S root | awk '{print $2}')" = L
+else
+[[ $# == 0 ]]
+if [[ ! -e $base/etc/debian_version ]]; then
+    debootstrap --arch=arm64 --variant=minbase --include=systemd,systemd-sysv,dbus,iproute2,procps,ca-certificates,locales,netbase,ifupdown,isc-dhcp-client,openssh-server,iputils-ping,debian-archive-keyring,apt-utils \
+         trixie "$base" http://deb.debian.org/debian
+fi
+: >"$base/etc/apt/sources.list"
+cp /repo/config/debian.sources "$base/etc/apt/sources.list.d/"
+printf '#!/bin/sh\nexit 101\n' >"$base/usr/sbin/policy-rc.d"
+chmod 755 "$base/usr/sbin/policy-rc.d"
+echo debian >"$base/etc/hostname"
+/repo/scripts/in-root ct /bin/bash -se <<'SETUP'
+apt-get update -o APT::Update::Error-Mode=any
+apt-get -y full-upgrade
+apt-get clean
+apt-get check
+test -z "$(dpkg --audit)"
+test "$(passwd -S root | awk '{print $2}')" == L
+SETUP
+rm -f "$base"/etc/ssh/ssh_host_* "$base"/var/cache/apt/archives/*.deb \
+    "$base"/var/lib/systemd/random-seed "$base"/var/lib/dbus/machine-id \
+    "$base"/usr/sbin/policy-rc.d "$base"/etc/machine-id "$base"/etc/resolv.conf
+rm -rf "$base"/var/lib/apt/lists/* "$base"/tmp/* "$base"/var/tmp/* "$base"/var/log/journal/*
+find "$base/var/log" -type f -exec truncate -s 0 {} +
+: >"$base/etc/machine-id"
+: >"$base/etc/resolv.conf"
+ln -s /etc/machine-id "$base/var/lib/dbus/machine-id"
+fi
+rm -f -- "$base"/etc/{passwd-,shadow-,group-,gshadow-}
+rm -f -- "$base"/var/cache/apt/{srcpkgcache,pkgcache}.bin
+rm -rf -- "$base/root/.cache"
+test ! -e "$base/root/.ssh/authorized_keys"
+# In a user namespace, a capability can be present without authority over
+# host kernel module loading, debugfs or configfs. Keep the stock units
+# intact and select the same LXC condition as sys-kernel-tracing.mount.
+for unit in sys-kernel-debug.mount sys-kernel-config.mount systemd-modules-load.service; do
+    test -f "$base/usr/lib/systemd/system/$unit"
+    dir="$base/etc/systemd/system/$unit.d"
+    install -d -m755 "$dir"
+    printf '[Unit]\nConditionVirtualization=!lxc\n' >"$dir/90-r76s-lxc.conf"
+    chmod 644 "$dir/90-r76s-lxc.conf"
+done
+version=$(<"$base/etc/debian_version")
+[[ $version == 13.* ]]
+file=debian-13-standard_${version}-3_arm64.tar.zst
+mkdir -p /build/stage/template
+tar -C "$base" --numeric-owner --xattrs --acls -cf - . | zstd -q -T2 -5 -o "/build/stage/template/$file" -f
+zstd -q -t "/build/stage/template/$file"
+echo "$file" >/build/stage/template/name
+ls -lh "/build/stage/template/$file"

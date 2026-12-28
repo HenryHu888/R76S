@@ -1,0 +1,49 @@
+#!/usr/bin/python3
+"""Backport upstream AP/DTIM support without changing the Wi-Fi stack in use."""
+from pathlib import Path
+from hashlib import sha256
+import json
+import re
+import subprocess
+import sys
+
+def require(ok,message):
+    if not ok:
+        raise SystemExit(message)
+
+def digest(file):
+    return sha256(file.read_bytes()).hexdigest()
+
+require(len(sys.argv)==2 and sys.argv[1] in ("lts","bsp"),"usage: rtw88 lts|bsp")
+k=sys.argv[1]
+base=Path(__file__).resolve().parents[1]/"build/rtw88"
+spec=base/"inputs.json"
+require(digest(spec)=="b5d517465f12d5ea93ad3b98da1c98ea2bbba513ef2d85f2af891eb051400add","RTW88 input list mismatch")
+patch=base/(k+".patch")
+stamp,files=json.loads(spec.read_text())[k]
+require(digest(patch)==stamp,"RTW88 patch mismatch")
+source=Path("drivers/net/wireless/realtek/rtw88")
+def matches(index):
+    return all(digest(source/name)==values[index] for name,values in files.items())
+
+if matches(0):
+    subprocess.run(["git","apply","--check",patch],check=True)
+    subprocess.run(["git","apply",patch],check=True)
+order=base/"tx-order.patch"
+expected={
+    "bsp":"5d0eb3c3e37dcfd9608e9f13002c13b563ac3e688e1989bd04fc5ff691520378",
+    "lts":"adbae144a8df832ba9f56d094dd5372d1efd71773112f013e355ddf5d429ac4c",
+}[k]
+require(digest(order)=="e7cae671963ec1251feaf0705d9c492d9f5c3016c3b44ac5d2dc0b4a25ed7e6f","RTW88 ordering patch mismatch")
+if matches(1):
+    subprocess.run(["patch","--batch","--fuzz=0","--no-backup-if-mismatch","-p1","-i",order],cwd=source,check=True)
+require(all(digest(source/name)==(expected if name=="sdio.c" else values[1])
+            for name,values in files.items()),"Unexpected RTW88 source combination")
+sdio=(source/"sdio.c").read_text()
+require("case RTW_TX_QUEUE_MGMT:\n\t\treturn TX_DESC_QSEL_MGMT;" in sdio and
+        re.search(r"if \(!ret && queued\)\s+rtw_sdio_indicate_tx_status\(rtwdev, skb\);\s+if \(bus_claim\)\s+sdio_release_host",sdio) and
+        "__skb_pad(skb, pad_size, false)" in sdio and
+        "queue == RTW_TX_QUEUE_HI0 && !rtw_tx_bmc_use_hiq(rtwdev, skb)" in sdio,
+        "RTW88 SDIO prerequisite mismatch")
+require("sta_mode_only" not in (source/"main.c").read_text(),"RTW88 AP disabled")
+print("PASS rtw88 SDIO",k,"AP, TX status before host release, zero padding and DTIM queue",expected)

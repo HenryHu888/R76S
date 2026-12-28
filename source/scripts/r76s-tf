@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Prepare a card-sized NanoPi R76S image or write a new removable TF card.
+
+All sizes are bytes (not marketed capacities). Validate BEFORE touching a card.
+The loader, partition boundaries, GUIDs, filesystems and boot menu are immutable.
+"""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import lzma
+import os
+from pathlib import Path
+import plistlib
+import re
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import uuid
+from zlib import crc32
+
+S = 512
+TABLE = 32*S
+TAIL = TABLE + S
+HEAD = TAIL + S
+M = 1 << 20
+MAX_SOURCE = 16 << 30
+MAX_DISK = 4 << 40
+TYPES = [uuid.UUID(x).bytes_le for x in (
+    'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7', '0fc63daf-8483-4772-8e79-3d69d8477de4')]
+PROFILES = {(b'R76S_BOOT', b'R76S_ROOT'): 1081344, (b'R76S_FLASH', b'R76S_INSTALL'): 294912}
+
+
+def check(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+def read_at(f, off, n):
+    f.seek(off)
+    data = f.read(n)
+    check(len(data) == n, f'short read at {off}')
+    return data
+
+
+def write_at(f, off, data):
+    f.seek(off)
+    check(f.write(data) == len(data), f'short write at {off}')
+
+
+def header(data, table, here, peer, at, last):
+    fields = struct.unpack_from('<8sIIII4Q16sQIII', data)
+    sig, rev, size, crc, reserved, this, other, first, end, guid, sector, count, width, arrcrc = fields
+    check((sig, rev, size, reserved) == (b'EFI PART', 65536, 92, 0), 'GPT version')
+    check(crc == crc32(data[:16]+bytes(4)+data[20:92]), 'GPT header CRC')
+    check((this, other, sector, first, end) == (here, peer, at, 34, last-33), 'GPT LBA')
+    check((count, width, arrcrc) == (128, 128, crc32(table)), 'GPT table CRC')
+    check(any(guid) and not any(data[92:]), 'GPT disk GUID or padding')
+    return guid
+
+
+def validate(f, size, original=None):
+    check(0 < size <= MAX_DISK and size % S == 0, 'unsupported capacity or sector size')
+    last = size//S - 1
+    h = read_at(f, 0, HEAD)
+    b = read_at(f, size-TAIL, TAIL)
+    t = h[2*S:]
+    check(h[510:512] == b'\x55\xaa' and h[450] == 0xee and not any(h[462:510]), 'protective MBR')
+    check(struct.unpack_from('<II', h, 454) == (1, min(last, 0xffffffff)), 'protective MBR size')
+    guid = header(h[S:2*S], t, 1, last, 2, last)
+    check(header(b[TABLE:], b[:TABLE], last, 1, last-32, last) == guid, 'backup GUID')
+    check(t == b[:TABLE] and not any(t[256:]), 'GPT copies or extra partition')
+    names = tuple(t[x+56:x+128].decode('utf-16le').rstrip('\0').encode('ascii') for x in (0, 128))
+    start = PROFILES.get(names)
+    check(start, 'unrecognized R76S image')
+    check(t[:16] == TYPES[0] and t[128:144] == TYPES[1], 'partition types')
+    check(len({bytes(16), guid, t[16:32], t[144:160]}) == 4, 'partition GUIDs')
+    check(struct.unpack_from('<3Q', t, 32) == (32768, start-1, 4), 'boot partition geometry')
+    end = (original or size)//S - 2049
+    check(start < end < last-33 and struct.unpack_from('<3Q', t, 160) == (start, end, 0),
+          'root partition geometry')
+    check(read_at(f, 64*S, 4) == b'RKNS' and read_at(f, 16384*S, 4) == b'\xd0\x0d\xfe\xed', 'loader markers')
+    fat = read_at(f, 32768*S, S)
+    check(fat[71:82].rstrip() == names[0] and fat[82:90] == b'FAT32   ' and fat[510:] == b'\x55\xaa',
+          'FAT32 superblock')
+    ext = read_at(f, start*S+1024, 1024)
+    check(ext[56:58] == b'\x53\xef' and ext[120:136].rstrip(b'\0') == names[1], 'ext4 superblock')
+    blocks = struct.unpack_from('<I', ext, 4)[0] | struct.unpack_from('<I', ext, 0x150)[0] << 32
+    shift = struct.unpack_from('<I', ext, 24)[0]
+    check(shift <= 6 and blocks*(1024 << shift) == (end-start+1)*S, 'ext4 size')
+    return names[1].decode()
+
+
+def relocate(f, length, capacity, *, grow_file=True):
+    check(length <= capacity <= MAX_DISK and capacity % S == 0, 'card too small or misaligned')
+    kind = validate(f, length)
+    if capacity == length:
+        return kind
+    last = capacity//S - 1
+    h = bytearray(read_at(f, 0, HEAD))
+    b = bytearray(read_at(f, length-S, S))
+    h[451:454] = b'\xfe\xff\xff'
+    struct.pack_into('<I', h, 458, min(last, 0xffffffff))
+    struct.pack_into('<Q', h, S+32, last)
+    struct.pack_into('<Q', b, 24, last)
+    struct.pack_into('<Q', b, 72, last-32)
+    for data, base in ((h, S), (b, 0)):
+        struct.pack_into('<Q', data, base+48, last-33)
+        struct.pack_into('<I', data, base+16, 0)
+        struct.pack_into('<I', data, base+16, crc32(data[base:base+92]))
+    if grow_file:
+        f.truncate(capacity)
+    # The former backup can partially overlap the new one (+1 ... +32 sectors).
+    write_at(f, length-TAIL, bytes(TAIL))
+    write_at(f, capacity-TAIL, h[2*S:]+b)
+    write_at(f, 0, h[:2*S])
+    check(read_at(f, length-TAIL, min(TAIL, capacity-length)) == bytes(min(TAIL, capacity-length)),
+          'stale backup')
+    check(validate(f, capacity, length) == kind, 'card GPT validation')
+    return kind
+
+
+def listed(folder, filename, raw):
+    path = folder/('SHA256SUMS.raw' if raw else 'SHA256SUMS')
+    check(path.is_file() and not path.is_symlink(), f'missing checksum list {path}')
+    hits = [t[0] for t in map(str.split, path.read_text().splitlines()) if len(t) == 2 and t[1] == filename]
+    check(len(hits) == 1 and re.fullmatch(r'[a-f0-9]{64}', hits[0]), 'missing or ambiguous checksum '+filename)
+    return hits[0]
+
+
+def stage(src, rawsum, folder, out):
+    check(src.is_file() and not src.is_symlink(), 'source must be a regular image')
+    compressed = src.name.endswith('.img.xz')
+    check(compressed or src.name.endswith('.img'), 'expected .img or .img.xz')
+    rawname = src.name[:-3] if compressed else src.name
+    expected = rawsum or listed(folder, rawname, True)
+    check(re.fullmatch(r'[a-f0-9]{64}', expected), 'invalid uncompressed SHA256')
+    with contextlib.ExitStack() as stack:
+        f = stack.enter_context(src.open('rb'))
+        if compressed:
+            if not rawsum:
+                want = listed(folder, src.name, False)
+                digest = hashlib.sha256()
+                for block in iter(lambda: f.read(4*M), b''):
+                    digest.update(block)
+                check(want == digest.hexdigest(), 'compressed SHA256 mismatch')
+                f.seek(0)
+            f = stack.enter_context(lzma.LZMAFile(f))
+        digest = hashlib.sha256()
+        length = 0
+        zero = bytes(4*M)
+        for block in iter(lambda: f.read(4*M), b''):
+            check(length + len(block) <= MAX_SOURCE, 'input image too large')
+            digest.update(block)
+            if block != zero:
+                write_at(out, length, block)
+            length += len(block)
+    check(digest.hexdigest() == expected, 'raw SHA256 mismatch')
+    out.truncate(length)
+    print('Verified raw SHA256', expected, 'bytes', length, flush=True)
+    return length
+
+
+def media(path):
+    """Read-only identification. Only writable, removable 512-byte whole disks."""
+    if sys.platform == 'darwin':
+        check(re.fullmatch('/dev/disk[1-9][0-9]*', path), 'use a whole external disk, e.g. /dev/diskN')
+        p = plistlib.loads(subprocess.check_output(['/usr/sbin/diskutil', 'info', '-plist', path]))
+        check(p['DeviceNode'] == path and p['Whole'] and not p['Internal'] and p['Removable']
+              and p['Writable'] and p['DeviceBlockSize'] == S and p.get('VirtualOrPhysical') == 'Physical',
+              'require a physical, external removable card')
+        size = p['TotalSize']
+        raw = path.replace('/dev/disk', '/dev/rdisk')
+    elif sys.platform.startswith('linux'):
+        check(re.fullmatch(r'/dev/(sd[a-z]+|mmcblk[0-9]+)', path), 'use a whole removable SD card')
+        entry = Path('/sys/class/block')/Path(path).name
+        def val(key):
+            return (entry/key).read_text().strip()
+        sd = path.startswith('/dev/mmcblk') and val('device/type') == 'SD'
+        check((sd or (path.startswith('/dev/sd') and val('removable') == '1'))
+              and val('queue/logical_block_size') == '512' and val('ro') == '0'
+              and not (entry/'partition').exists(), 'require a removable SD card, never eMMC')
+        size = int(val('size'))*S
+        raw = path
+    else:
+        raise ValueError('use --capacity-bytes and --output on this OS')
+    check(0 < size <= MAX_DISK and size % S == 0, 'unsupported device capacity')
+    st = os.lstat(raw)
+    check((stat.S_ISBLK(st.st_mode) if raw == path else stat.S_ISCHR(st.st_mode)), 'device type')
+    return size, raw, st.st_rdev
+
+
+def copy_card(card, src, length, size):
+    # A newly formatted TF may contain user data. A previous R76S rescue disk
+    # is never a valid destination, even when an erase token was supplied.
+    head = read_at(card, 0, HEAD)
+    check('R76S_'.encode('utf-16le') not in head and read_at(card, 64*S, S)[:4] != b'RKNS',
+          'refuse an existing R76S or Rockchip rescue card')
+    spans = [(0, length)]
+    if size > length:
+        spans.append((max(length, size-4*M), size))
+    for writing in (True, False):
+        digest = hashlib.sha256()
+        for start, end in spans:
+            for offset in range(start, end, 4*M):
+                n = min(4*M, end-offset)
+                chunk = read_at(src, offset, n)
+                if writing:
+                    write_at(card, offset, chunk)
+                else:
+                    actual = read_at(card, offset, n)
+                    check(chunk == actual, f'readback mismatch at {offset}')
+                    digest.update(actual)
+        if writing:
+            card.flush()
+            os.fsync(card.fileno())
+            if sys.platform == 'darwin' and hasattr(fcntl, 'F_FULLFSYNC'):
+                try:
+                    fcntl.fcntl(card.fileno(), fcntl.F_FULLFSYNC)
+                except OSError:
+                    pass  # Some USB readers implement fsync only.
+    # Both headers and table copies were included in the byte-for-byte readback.
+    print('Written ranges verified SHA256', digest.hexdigest(), spans)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('source', type=Path, nargs='?')
+    p.add_argument('--checksums', type=Path, help='folder containing SHA256SUMS and SHA256SUMS.raw')
+    p.add_argument('--sha256', help='trusted UNCOMPRESSED SHA256 in place of the two lists')
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument('--capacity-bytes', type=int)
+    g.add_argument('--device', help='inspect a physical whole TF card, read-only by default')
+    dest = p.add_mutually_exclusive_group()
+    dest.add_argument('--output', type=Path, help='create a new sparse card-sized regular file')
+    dest.add_argument('--erase', help='write to --device; requires exact NAME@BYTES shown by inspection')
+    a = p.parse_args()
+    disk = media(a.device) if a.device else None
+    size = disk[0] if disk else a.capacity_bytes
+    if disk:
+        token = Path(a.device).name+'@'+str(size)
+        print('Card', a.device, 'bytes', size, 'erase token', token, flush=True)
+        if not a.source and not a.output and not a.erase:
+            return
+    check(a.source and (a.output or a.erase), 'specify a source and --output or --erase')
+    check(not a.erase or (disk and a.erase == token), 'erase token mismatch')
+    check(0 < size <= MAX_DISK and size % S == 0, 'card capacity must be a multiple of 512 bytes')
+    if a.output:
+        check(not a.output.exists() and not a.output.is_symlink(), 'destination already exists')
+    folder = a.output.parent if a.output else None
+    with tempfile.TemporaryDirectory(prefix='.r76s-card-', dir=folder) as td:
+        name = Path(td)/'disk'
+        with name.open('x+b') as out:
+            length = stage(a.source, a.sha256, a.checksums or a.source.parent, out)
+            kind = relocate(out, length, size)
+            out.flush()
+            os.fsync(out.fileno())
+            print('Checked', kind, 'backup GPT at LBA', size//S-1, flush=True)
+            if a.erase:
+                check(media(a.device) == disk, 'card changed during verification')
+                if sys.platform == 'darwin':
+                    subprocess.run(['/usr/sbin/diskutil', 'unmountDisk', a.device], check=True)
+                flags = os.O_RDWR | os.O_EXCL | os.O_NOFOLLOW
+                fd = os.open(disk[1], flags)
+                with os.fdopen(fd, 'r+b', buffering=0) as card:
+                    check(os.fstat(fd).st_rdev == disk[2] and media(a.device) == disk, 'card changed')
+                    copy_card(card, out, length, size)
+                if sys.platform == 'darwin':
+                    subprocess.run(['/usr/sbin/diskutil', 'eject', a.device], check=True)
+        if a.output:
+            os.link(name, a.output)
+            print('Created', a.output, 'bytes', size)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, KeyError, OSError, EOFError, lzma.LZMAError, subprocess.CalledProcessError) as exc:
+        sys.exit('r76s-tf: '+str(exc))

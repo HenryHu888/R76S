@@ -1,0 +1,259 @@
+--- a/drivers/iommu/rockchip-iommu.c
++++ b/drivers/iommu/rockchip-iommu.c
+@@ -24,12 +24,12 @@
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+-#include <linux/pm_domain.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <soc/rockchip/rockchip_iommu.h>
+ 
+ #include "dma-iommu.h"
++#include "rockchip-iommu-npu.h"
+ #include "iommu-pages.h"
+ 
+ /** MMU register offsets */
+@@ -120,7 +120,7 @@
+ };
+ 
+ struct rk_iommu {
+-	struct dev_pm_domain_list *domains;
++	struct device *npu_pd[2];
+ 	bool npu_quiescent;
+ 	struct device *dev;
+ 	void __iomem **bases;
+@@ -425,7 +425,7 @@
+ 	for (i = 0; i < iommu->num_mmu; i++) {
+ 		u32 status = rk_iommu_read(iommu->bases[i], RK_MMU_STATUS);
+ 
+-		if (iommu->domains && !(status & RK_MMU_STATUS_PAGING_ENABLED))
++		if (iommu->npu_pd[0] && !(status & RK_MMU_STATUS_PAGING_ENABLED))
+ 			continue;
+ 		active &= !!(status & RK_MMU_STATUS_STALL_ACTIVE);
+ 	}
+@@ -469,11 +469,11 @@
+ 		return 0;
+ 
+ 	/* During a retry, only some NPU banks may still be paging. */
+-	if (!iommu->domains && !rk_iommu_is_paging_enabled(iommu))
++	if (!iommu->npu_pd[0] && !rk_iommu_is_paging_enabled(iommu))
+ 		return 0;
+ 
+ read_wa:
+-	if (iommu->domains) {
++	if (iommu->npu_pd[0]) {
+ 		for (i = 0; i < iommu->num_mmu; i++)
+ 			if (rk_iommu_read(iommu->bases[i], RK_MMU_STATUS) &
+ 			    RK_MMU_STATUS_PAGING_ENABLED)
+@@ -516,14 +516,14 @@
+ 
+ static bool rk_iommu_stall_released(struct rk_iommu *iommu)
+ {
+-	if (!iommu->domains)
++	if (!iommu->npu_pd[0])
+ 		return !rk_iommu_is_stall_active(iommu);
+ 	return rk_iommu_npu_all_clear(iommu, RK_MMU_STATUS_STALL_ACTIVE);
+ }
+ 
+ static bool rk_iommu_paging_disabled(struct rk_iommu *iommu)
+ {
+-	if (!iommu->domains)
++	if (!iommu->npu_pd[0])
+ 		return !rk_iommu_is_paging_enabled(iommu);
+ 	return rk_iommu_npu_all_clear(iommu, RK_MMU_STATUS_PAGING_ENABLED);
+ }
+@@ -828,6 +828,12 @@
+ 	int err;
+ 
+ 	err = pm_runtime_get_if_in_use(iommu->dev);
++	/* Both cores share their SPI with the MMU. An idle supplier
++	 * has no accessible fault registers and cannot claim the IRQ.
++	 * A negative PM error remains visible, as on the BSP path.
++	 */
++	if (!err && iommu->npu_pd[0])
++		return IRQ_NONE;
+ 	if (WARN_ON_ONCE(err <= 0))
+ 		return ret;
+ 
+@@ -1196,9 +1202,9 @@
+ {
+ 	int i;
+ 
+-	if (iommu->domains) {
+-		for (i = 0; i < iommu->domains->num_pds; i++) {
+-			if (pm_runtime_status_suspended(iommu->domains->pd_devs[i])) {
++	if (iommu->npu_pd[0]) {
++		for (i = 0; i < ARRAY_SIZE(iommu->npu_pd); i++) {
++			if (pm_runtime_status_suspended(iommu->npu_pd[i])) {
+ 				dev_err(iommu->dev, "NPU power domain %d suspended\n", i);
+ 				return -EHOSTDOWN;
+ 			}
+@@ -1250,18 +1256,11 @@
+ {
+ 	int i, ret;
+ 
+-	if (iommu->domains)
++	if (iommu->npu_pd[0]) {
+ 		WRITE_ONCE(iommu->npu_quiescent, false);
+-	if (iommu->domains) {
+ 		ret = rk_iommu_enable_clocks(iommu);
+ 		if (ret)
+ 			return ret;
+-	} else {
+-		/* Preserve the BSP path for unrelated providers. */
+-		WARN_ON(clk_bulk_enable(iommu->num_clocks, iommu->clocks));
+-	}
+-
+-	if (iommu->domains) {
+ 		ret = rk_iommu_npu_disable(iommu);
+ 		clk_bulk_disable(iommu->num_clocks, iommu->clocks);
+ 		if (!ret)
+@@ -1269,6 +1268,8 @@
+ 		return ret;
+ 	}
+ 
++	/* Preserve the BSP path for unrelated providers. */
++	WARN_ON(clk_bulk_enable(iommu->num_clocks, iommu->clocks));
+ 	rk_iommu_enable_stall(iommu);
+ 	rk_iommu_disable_paging(iommu);
+ 	for (i = 0; i < iommu->num_mmu; i++) {
+@@ -1313,7 +1314,7 @@
+ 	if (iommu->pf_fake_mode_en)
+ 		irq_mask |= RK_MMU_IRQ_PF_FAKE_MST0;
+ 
+-	if (iommu->domains) {
++	if (iommu->npu_pd[0]) {
+ 		WRITE_ONCE(iommu->npu_quiescent, false);
+ 		WRITE_ONCE(iommu->iommu_enabled, false);
+ 	}
+@@ -1350,7 +1351,7 @@
+ 	ret = rk_iommu_enable_paging(iommu);
+ 
+ out_disable_stall:
+-	if (iommu->domains) {
++	if (iommu->npu_pd[0]) {
+ 		int release = rk_iommu_disable_stall(iommu);
+ 
+ 		if (!ret)
+@@ -1411,7 +1412,7 @@
+ 	    dev->iommu->iommu_dev->ops != &rk_iommu_ops)
+ 		return false;
+ 	iommu = rk_iommu_from_dev(dev);
+-	return iommu && iommu->domains && smp_load_acquire(&iommu->npu_quiescent);
++	return iommu && iommu->npu_pd[0] && smp_load_acquire(&iommu->npu_quiescent);
+ }
+ EXPORT_SYMBOL_GPL(rockchip_iommu_npu_quiescent);
+ 
+@@ -1443,7 +1444,7 @@
+ 	struct rk_iommu *iommu;
+ 	struct rk_iommu_domain *rk_domain;
+ 	unsigned long flags;
+-	int ret;
++	int ret = 0;
+ 
+ 	/* Allow 'virtual devices' (eg drm) to detach from domain */
+ 	iommu = rk_iommu_from_dev(dev);
+@@ -1457,18 +1458,37 @@
+ 	if (iommu->domain == identity_domain)
+ 		return 0;
+ 
++	/* A failed NPU shutdown must leave the old domain attached. */
++	if (iommu->npu_pd[0]) {
++		ret = pm_runtime_get_if_in_use(iommu->dev);
++		if (ret < 0)
++			return ret;
++		if (!ret && !pm_runtime_status_suspended(iommu->dev))
++			return -EBUSY;
++		if (ret > 0) {
++			int err = rk_iommu_disable(iommu);
++
++			if (err) {
++				pm_runtime_put(iommu->dev);
++				return err;
++			}
++		}
++	}
++
+ 	iommu->domain = identity_domain;
+ 
+ 	spin_lock_irqsave(&rk_domain->iommus_lock, flags);
+ 	list_del_init(&iommu->node);
+ 	spin_unlock_irqrestore(&rk_domain->iommus_lock, flags);
+ 
+-	ret = pm_runtime_get_if_in_use(iommu->dev);
+-	WARN_ON_ONCE(ret < 0);
+-	if (ret > 0) {
+-		rk_iommu_disable(iommu);
++	if (!iommu->npu_pd[0]) {
++		ret = pm_runtime_get_if_in_use(iommu->dev);
++		WARN_ON_ONCE(ret < 0);
++		if (ret > 0)
++			rk_iommu_disable(iommu);
++	}
++	if (ret > 0)
+ 		pm_runtime_put(iommu->dev);
+-	}
+ 
+ 	return 0;
+ }
+@@ -1753,14 +1773,8 @@
+ 
+ static int rk_iommu_attach_npu_domains(struct rk_iommu *iommu)
+ {
+-	static const char * const names[] = { "npu0", "npu1" };
+-	static const struct dev_pm_domain_attach_data data = {
+-		.pd_names = names,
+-		.num_pd_names = ARRAY_SIZE(names),
+-	};
+ 	struct device *dev = iommu->dev;
+ 	struct device_node *np = dev->of_node;
+-	int ret;
+ 
+ 	if (!of_device_is_compatible(np, "rockchip,rk3576-iommu")) {
+ 		struct resource *res = platform_get_resource(to_platform_device(dev),
+@@ -1780,15 +1794,7 @@
+ 	    of_count_phandle_with_args(np, "power-domains", "#power-domain-cells") != 2)
+ 		return dev_err_probe(dev, -EINVAL, "incomplete RK3576 NPU MMU resources\n");
+ 
+-	ret = devm_pm_domain_attach_list(dev, &data, &iommu->domains);
+-	if (ret != 2)
+-		return dev_err_probe(dev, ret < 0 ? ret : -EINVAL,
+-				     "expected both RK3576 NPU domains\n");
+-
+-	if (iommu->domains->pd_devs[0]->pm_domain == iommu->domains->pd_devs[1]->pm_domain)
+-		return dev_err_probe(dev, -EINVAL, "duplicate RK3576 NPU domains\n");
+-
+-	return 0;
++	return rk_iommu_npu_link_domains(dev, iommu->npu_pd);
+ }
+ 
+ static int rk_iommu_probe(struct platform_device *pdev)
+@@ -1994,7 +2000,7 @@
+ 		return 0;
+ 
+ 	/* Preserve runtime links until every NPU bank has quiesced. */
+-	if (iommu->domains)
++	if (iommu->npu_pd[0])
+ 		return rk_iommu_disable(iommu) ? -EBUSY : 0;
+ 	return rk_iommu_disable(iommu);
+ }
+--- a/drivers/rknpu/rknpu_drv.c
++++ b/drivers/rknpu/rknpu_drv.c
+@@ -1701,7 +1701,7 @@
+ #ifndef FPGA_PLATFORM
+ 	ret = rknpu_devfreq_init(rknpu_dev);
+ 	if (ret == -EPROBE_DEFER || (ret && config == &rk3576_rknpu_config))
+-		goto err_devfreq_remove;
++		goto err_power_off;
+ #endif
+ 
+ 	// set default power put delay to 3s
+@@ -1762,6 +1762,7 @@
+ err_devfreq_remove:
+ #ifndef FPGA_PLATFORM
+ 	rknpu_devfreq_remove(rknpu_dev);
++err_power_off:
+ #endif
+ 	rknpu_release_power(rknpu_dev, true);
+ 

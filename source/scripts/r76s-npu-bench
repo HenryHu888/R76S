@@ -1,0 +1,366 @@
+#!/usr/bin/python3
+"""Offline RK3576 INT8 benchmark for the R76S with validation and thermal supervision."""
+import argparse
+from array import array
+import contextlib
+import ctypes as c
+import datetime
+import hashlib
+import json
+import multiprocessing as mp
+import os
+from pathlib import Path
+import random
+import re
+import runpy
+import signal
+import subprocess as sp
+import sys
+import time
+
+RUNTIME=Path("/usr/local/lib/librknnrt.so")
+SHA256="4b6cc575bedf8952b13db4b1190fa3b3d2ac213f00be774ff6ccd19d651970c0"
+SAFETY="/usr/local/sbin/r76s-bench"
+I,U,H,Q=c.c_int32,c.c_uint32,c.c_int16,c.c_uint64
+P=c.POINTER
+
+class Info(c.Structure):
+    _fields_=[("M",I),("K",I),("N",I),("type",I),("B_layout",H),("B_quant_type",H),
+              ("AC_layout",H),("AC_quant_type",H),("iommu_domain_id",I),("group_size",H),
+              ("reserved",c.c_int8*34)]
+
+class Attr(c.Structure):
+    _fields_=[("name",c.c_char*256),("n_dims",U),("dims",U*16),("size",U),("type",I)]
+
+class IO(c.Structure):
+    _fields_=[("A",Attr),("B",Attr),("C",Attr)]
+
+class Mem(c.Structure):
+    _fields_=[("virt_addr",c.c_void_p),("phys_addr",Q),("fd",I),("offset",I),
+              ("size",U),("flags",U),("priv_data",c.c_void_p)]
+
+def check(ok,reason):
+    if not ok:
+        raise ValueError(reason)
+
+def runtime(path):
+    lib=c.CDLL(str(path))
+    for name,result,inputs in (
+        ("matmul_create",I,[P(Q),P(Info),P(IO)]),
+        ("matmul_set_core_mask",I,[Q,I]),
+        ("create_mem",P(Mem),[Q,U]),
+        ("matmul_set_io_mem",I,[Q,P(Mem),P(Attr)]),
+        ("mem_sync",I,[Q,P(Mem),I]),
+        ("matmul_run",I,[Q]),
+        ("destroy_mem",I,[Q,P(Mem)]),
+        ("matmul_destroy",I,[Q])):
+        f=getattr(lib,"rknn_"+name)
+        f.argtypes=inputs
+        f.restype=result
+    return lib
+
+def call(func,*args):
+    result=func(*args)
+    check(result==0,f"{func.__name__} returned {result}")
+
+def patterns(n,core):
+    # Each row of A is dense with one distinct element. Use the column
+    # sums of B to compute every reference value independently in O(n^2).
+    b=array("b",random.Random(357600+core).randbytes(n*n))
+    sums=[sum(b[j::n]) for j in range(n)]
+    pairs=[]
+    for variant in range(3):
+        a=array("b")
+        ref=array("i")
+        for row in range(n):
+            level=(5*row+7*variant+11*core)%49-24
+            k=(13*row+5*variant+core)%n
+            offset=(41+row%29)*(-1 if (row+variant)%2 else 1)
+            a.extend(array("b",[level])*n)
+            a[-n+k]+=offset
+            start=k*n
+            ref.extend(level*s+offset*v for s,v in zip(sums,b[start:start+n],strict=True))
+        pairs.append((a.tobytes(),ref.tobytes()))
+    return b.tobytes(),pairs
+
+def measure(conn,libpath,core,n,seconds):
+    lib=runtime(libpath)
+    b,inputs=patterns(n,core)
+    ctx,info,io=Q(),Info(M=n,K=n,N=n,type=2),IO()
+    with contextlib.ExitStack() as release:
+        call(lib.rknn_matmul_create,c.byref(ctx),c.byref(info),c.byref(io))
+        release.callback(call,lib.rknn_matmul_destroy,ctx)
+        call(lib.rknn_matmul_set_core_mask,ctx,1<<core)
+        buffers=[]
+        for attr,minimum in ((io.A,n*n),(io.B,n*n),(io.C,4*n*n)):
+            check(minimum<=attr.size<=4*minimum,"unexpected RKNN tensor size")
+            buf=lib.rknn_create_mem(ctx,attr.size)
+            check(bool(buf),"RKNN memory allocation failed")
+            release.callback(call,lib.rknn_destroy_mem,ctx,buf)
+            check(buf.contents.size>=attr.size and buf.contents.virt_addr,"invalid RKNN mapping")
+            c.memset(buf.contents.virt_addr,0,attr.size)
+            buffers.append(buf)
+        left,right,out=buffers
+        c.memmove(right.contents.virt_addr,b,len(b))
+        def prepare(idx):
+            source,expected=inputs[idx%len(inputs)]
+            c.memmove(left.contents.virt_addr,source,len(source))
+            c.memset(out.contents.virt_addr,0x7f,io.C.size)
+            return expected
+        def sync_dynamic():
+            for tensor in (left,out):
+                call(lib.rknn_mem_sync,ctx,tensor,1)
+        def verify(expected):
+            call(lib.rknn_mem_sync,ctx,out,2)
+            result=c.string_at(out.contents.virt_addr,len(expected))
+            if result!=expected:
+                off=next(i for i,(a,b) in enumerate(zip(result,expected,strict=True)) if a!=b)//4
+                raise ValueError(f"core {core} incorrect INT32 result at row {off//n}, column {off%n}")
+        expected=prepare(0)
+        # Bind only after copying the fixed normal-layout B. Vary A per block.
+        for attr,buf in zip((io.A,io.B,io.C),buffers,strict=True):
+            call(lib.rknn_matmul_set_io_mem,ctx,buf,c.byref(attr))
+        call(lib.rknn_mem_sync,ctx,right,1)
+        sync_dynamic()
+        call(lib.rknn_matmul_run,ctx)
+        verify(expected)
+        conn.send(("ready",core))
+        check(conn.poll(30),"start deadline")
+        start=conn.recv()
+        time.sleep(max(0,start-time.monotonic()))
+        first=time.monotonic()
+        check(first<start+0.25,"start skew exceeded 250 ms")
+        blocks=0
+        jobs=0
+        api=0
+        end=start+seconds
+        while time.monotonic()<end:
+            expected=prepare(blocks+1)
+            sync_dynamic()
+            stop=min(end,time.monotonic()+0.25)
+            begin=time.monotonic()
+            repeats=0
+            while True:
+                call(lib.rknn_matmul_run,ctx)
+                repeats+=1
+                now=time.monotonic()
+                if now>=stop:
+                    break
+            api+=now-begin
+            verify(expected)
+            blocks+=1
+            jobs+=repeats
+        last=time.monotonic()
+        check(jobs>0 and blocks>0 and api>0,"no successful work")
+    return dict(core=core,matmuls=jobs,blocks_verified=blocks,values_per_block=n*n,
+                api_s=round(api,6),ms_per_matmul=round(1000*api/jobs,6),
+                start_lag_s=round(first-start,6),elapsed_s=round(last-start,6))
+
+def worker(conn,libpath,core,n,seconds):
+    signal.signal(signal.SIGINT,signal.SIG_IGN)
+    signal.signal(signal.SIGTERM,signal.SIG_DFL)
+    signal.signal(signal.SIGHUP,signal.SIG_DFL)
+    try:
+        result=measure(conn,libpath,core,n,seconds)
+        conn.send(("done",result))
+    except Exception as issue:
+        conn.send(("failed",str(issue)[:240]))
+    finally:
+        conn.close()
+
+def thermals(read,expected,limit):
+    values=read()
+    check(set(values)==set(expected) and any("npu" in k.lower() for k in values),"NPU temperature unavailable or zone lost")
+    check(-20<min(values.values()) and max(values.values())<limit,"temperature limit or invalid sensor")
+    return max(values.values()),max(v for k,v in values.items() if "npu" in k.lower())
+
+def group(cores,n,seconds,libpath,read,expected,limit):
+    ctx=mp.get_context("fork")
+    procs=[]
+    receivers={}
+    samples=[]
+    def sample():
+        temps=thermals(read,expected,limit)
+        samples.append(temps)
+    def receive(stage,deadline):
+        pending=receivers.copy()
+        result={}
+        while pending:
+            check(time.monotonic()<deadline,stage+" timeout")
+            sample()
+            for core,conn in list(pending.items()):
+                if not conn.poll(0):
+                    continue
+                try:
+                    tag,value=conn.recv()
+                except EOFError as e:
+                    raise ValueError(f"core {core} process exited unexpectedly") from e
+                check(tag==stage,f"core {core} {tag} - {value}")
+                result[core]=value
+                del pending[core]
+            if pending:
+                time.sleep(0.1)
+        return [result[i] for i in cores]
+    try:
+        sample()
+        for core in cores:
+            parent,child=ctx.Pipe()
+            proc=ctx.Process(target=worker,args=(child,libpath,core,n,seconds))
+            proc.start()
+            child.close()
+            receivers[core]=parent
+            procs.append(proc)
+        check(receive("ready",time.monotonic()+25)==list(cores),"worker identity mismatch")
+        start=time.monotonic()+0.2
+        for conn in receivers.values():
+            conn.send(start)
+        rows=receive("done",start+seconds+6)
+        sample()
+        for worker_process in procs:
+            worker_process.join(timeout=2)
+            check(worker_process.exitcode==0,"runtime cleanup failed")
+    finally:
+        for proc in procs:
+            if proc.is_alive():
+                proc.terminate()
+        for proc in procs:
+            proc.join(timeout=1)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=2)
+        for conn in receivers.values():
+            conn.close()
+    elapsed=max(r["elapsed_s"] for r in rows)
+    ops=2*n**3*sum(r["matmuls"] for r in rows)
+    check(elapsed>=seconds-0.001 and elapsed<=seconds+1,"invalid completion time")
+    return dict(cores=rows,elapsed_s=elapsed,verified_block_gops=round(ops/(elapsed*1e9),6),
+                peak_c=max(i[0] for i in samples),peak_npu_c=max(i[1] for i in samples),
+                thermal_samples=len(samples))
+
+def power_state(base=Path("/sys/bus/platform/devices")):
+    result={}
+    for dev in ("27700000.npu","27702000.iommu"):
+        d=base/dev/"power"
+        state=(d/"runtime_status").read_text().strip()
+        check(state in ("active","suspending","resuming","suspended"),f"{dev} runtime PM is {state}")
+        active=int((d/"runtime_active_time").read_text())
+        idle=int((d/"runtime_suspended_time").read_text())
+        check(min(active,idle)>=0,"bad runtime PM counters")
+        result[dev]=dict(state=state,active_ms=active,idle_ms=idle)
+    return result
+
+def cycles(count,read,expected,limit,stop,state=power_state,cmd=("/usr/local/bin/r76s-npu-check",),
+           timeout=25):
+    """Observe runtime PM without forcing power/control or writing any sysfs knob."""
+    samples=[]
+    def watch():
+        samples.append(thermals(read,expected,limit))
+    def suspended():
+        end=time.monotonic()+timeout
+        while True:
+            watch()
+            data=state()
+            if data and all(v["state"]=="suspended" for v in data.values()):
+                return data
+            check(time.monotonic()<end,"waiting for runtime suspend timed out, check for other NPU clients")
+            time.sleep(0.2)
+    rows=[]
+    for i in range(count):
+        before=suspended()
+        start=time.monotonic()
+        task=sp.Popen(cmd,start_new_session=True,stdout=sp.PIPE,text=True,stdin=sp.DEVNULL)
+        try:
+            while True:
+                watch()
+                check(time.monotonic()-start<timeout,"dual NPU check timed out")
+                try:
+                    out,_=task.communicate(timeout=0.2)
+                    break
+                except sp.TimeoutExpired:
+                    pass
+            check(task.returncode==0 and all(out.splitlines().count(
+                f"NPU {j}: INT8 64x64, all 4096 outputs match CPU")==1 for j in (0,1)),
+                "both cores must match the CPU")
+        finally:
+            stop(task)
+            task.stdout.close()
+        done=time.monotonic()
+        after=suspended()
+        check(set(before)==set(after),"runtime PM device lost")
+        for dev,old in before.items():
+            check(after[dev]["active_ms"]>old["active_ms"] and after[dev]["idle_ms"]>=old["idle_ms"],
+                  f"{dev} missing runtime activity or counter reset")
+        rows.append(dict(cycle=i+1,before=before,after=after,verified_outputs=8192,
+                         start_to_verified_s=round(done-start,6),
+                         verified_to_idle_s=round(time.monotonic()-done,6)))
+        print("PASS runtime PM cycle",i+1,"both cores verified and suspended",flush=True)
+    return dict(cycles=rows,thermal_samples=len(samples),peak_c=max(i[0] for i in samples),
+                peak_npu_c=max(i[1] for i in samples))
+
+def board():
+    ids=Path("/proc/device-tree/compatible").read_bytes().split(b"\0")
+    check(b"rockchip,rk3576" in ids and set(ids)&{b"friendlyelec,nanopi-r76s",b"friendlyarm,nanopi-r76s"},
+          "R76S hardware required")
+    check(os.uname().machine=="aarch64" and sys.byteorder=="little" and array("i").itemsize==4,"unsupported ABI")
+    check([c.sizeof(t) for t in (Info,Attr,IO,Mem)]==[64,332,996,40],"RKNN ABI mismatch")
+    profile=re.search(r"\br76s\.profile=(turbo|bsp)\b",Path("/proc/cmdline").read_text())
+    check(profile,"select turbo or bsp")
+    check(Path("/etc/r76s/image-revision").read_text().strip() =="13","requires the R13 port")
+    check(hashlib.sha256(RUNTIME.read_bytes()).hexdigest()==SHA256,"unrecognized RKNN runtime, verify headers and library")
+    return profile[1]
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    mode=p.add_mutually_exclusive_group()
+    mode.add_argument("--seconds",type=int,help="5 to 120 seconds per group (default 10)")
+    mode.add_argument("--power-cycles",type=int,help="R13 turbo only, observe 1 to 50 idle/wake cycles instead")
+    p.add_argument("--out",type=Path,required=True,help="new JSON file")
+    args=p.parse_args()
+    if args.seconds is None:
+        args.seconds=10
+    check(5<=args.seconds<=120,"seconds out of range")
+    if args.power_cycles is not None:
+        check(1<=args.power_cycles<=50,"cycle count out of range")
+    check(not args.out.exists() and not args.out.is_symlink() and args.out.parent.is_dir(),"choose a new output file")
+    profile=board()
+    safety=runpy.run_path(SAFETY)
+    for sig in (signal.SIGHUP,signal.SIGTERM):
+        signal.signal(sig,safety["cancel"])
+    read=safety["temperatures"]
+    expected=read()
+    limit=min(82.0,safety["LIMIT"])
+    thermals(read,expected,limit)
+    if args.power_cycles is not None:
+        check(profile=="turbo","power cycles require R13 turbo")
+        pm=dict(schema=1,profile=profile,kernel=os.uname().release,rknn_sha256=SHA256,
+                utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),thermal_cutoff_c=limit,
+                runtime_pm=cycles(args.power_cycles,read,expected,limit,safety["stop"]))
+        with args.out.open("x") as f:
+            json.dump(pm,f,allow_nan=False,indent=2)
+            f.write("\n")
+        print("Runtime PM observations",args.out)
+        return
+    n=512
+    report=dict(schema=1,profile=profile,kernel=os.uname().release,rknn_sha256=SHA256,
+                utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),seconds=args.seconds,
+                matrix=n,dtype="INT8 x INT8 to INT32",ops_per_matmul=2*n**3,thermal_cutoff_c=limit)
+    for key,cores in (("core0",[0]),("core1",[1]),("both",[0,1])):
+        print("RKNN",key,"warming up and verifying",flush=True)
+        report[key]=group(cores,n,args.seconds,RUNTIME,read,expected,limit)
+    fastest=max(report["core0"]["verified_block_gops"],report["core1"]["verified_block_gops"])
+    check(fastest>0,"no measured throughput")
+    report["dual_vs_best_single"]=round(report["both"]["verified_block_gops"]/fastest,4)
+    with args.out.open("x") as f:
+        json.dump(report,f,allow_nan=False,indent=2)
+        f.write("\n")
+    for key in ("core0","core1","both"):
+        stats=report[key]
+        print(f"{key} {stats['verified_block_gops']:.2f} INT8 GOP/s, peak NPU {stats['peak_npu_c']:.1f} C, peak monitored {stats['peak_c']:.1f} C")
+    print("Dual / fastest single",report["dual_vs_best_single"])
+    print("Includes block verification and buffer synchronization. Output",args.out)
+
+if __name__=="__main__":
+    try:
+        main()
+    except (OSError,ValueError,RuntimeError,KeyboardInterrupt,EOFError) as issue:
+        sys.exit(f"Stopped: {issue}")

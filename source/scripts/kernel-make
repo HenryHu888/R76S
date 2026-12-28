@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+if [[ $1 == lts ]]; then cd /build/src/lts-final; else cd /build/src/linux-bsp; fi
+export KBUILD_BUILD_USER=r76s KBUILD_BUILD_HOST=arm64 ARCH=arm64 KBUILD_BUILD_VERSION=1
+export KBUILD_BUILD_TIMESTAMP='Thu, 24 Dec 2026 00:00:00 +0000'
+export KCFLAGS='-mtune=cortex-a72.cortex-a53'
+export CCACHE_DIR=/build/ccache
+ccache -M 22G
+if [[ $1 == lts ]]; then
+    make -j"${JOBS:-8}" CC='ccache gcc' drivers/video/rockchip/ drivers/iommu/rockchip-iommu.o drivers/media/platform/rockchip/rkvdec/
+fi
+make -j"${JOBS:-8}" CC='ccache gcc' Image modules rockchip/rk3576-nanopi-r76s.dtb

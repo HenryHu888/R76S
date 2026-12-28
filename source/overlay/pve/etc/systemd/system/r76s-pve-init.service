@@ -1,0 +1,15 @@
+[Unit]
+Description=Initialise local PVE storage and certificates
+ConditionPathExists=!/var/lib/r76s/pve-initialized
+Requires=pve-cluster.service
+After=pve-cluster.service r76s-grow.service
+Before=pvedaemon.service pveproxy.service pvestatd.service pve-guests.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/r76s/pve-init
+RemainAfterExit=true
+TimeoutStartSec=10min
+
+[Install]
+WantedBy=multi-user.target pve-cluster.service

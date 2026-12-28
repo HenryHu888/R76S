@@ -1,0 +1,59 @@
+#!/bin/bash
+set -euo pipefail
+cd /build/src
+if [[ $1 == lts ]]; then k=lts-final; else k=linux-bsp; fi
+dest=/build/stage/$1
+mkdir -p "$dest"
+[[ -d r8125-9.016.01 ]] || tar xf /repo/work/downloads/r8125.tar.bz2
+nic=/build/src/realtek-$1
+mkdir -p "$nic"
+cp -r r8125-9.016.01/src/. "$nic"
+python3 /repo/scripts/nic.py "$nic"
+patch --batch --fuzz=0 -p1 -d "$nic" < /repo/build/r76s-msi/rtl8125-rss.patch
+patch --batch --fuzz=0 -p1 -d "$nic" < /repo/build/r76s-msi/rtl8125-ptp.patch
+msi=/build/src/r76s-msi-$1
+mkdir -p "$msi"
+cp /repo/build/r76s-msi/{Kbuild,r76s_msi.c} "$msi/"
+dirs=("$nic" "$msi")
+if [[ $1 == lts ]]; then
+    mkdir -p rknpu-main
+    cp -r /repo/work/src/rknpu-module/{Kbuild,src} rknpu-main/
+    (cd rknpu-main && git apply --whitespace=error /repo/build/rk3576-npu/{probe,clock}.patch)
+    python3 /repo/scripts/npu-thermal.py rknpu-main
+    (cd rknpu-main && git apply --whitespace=error /repo/build/rk3576-npu/dvfs-power.patch)
+    /repo/scripts/rk-accel
+    dirs+=(/build/src/rknpu-main /build/src/rk-accel)
+fi
+for m in "${dirs[@]}"; do
+    args=(-C "$k" M="$m" ARCH=arm64 KCFLAGS=-mtune=cortex-a72.cortex-a53 -j3)
+    if [[ $1 == bsp ]]; then
+        # Vendor 6.12 has duplicate base BTF types. Refer to the exact
+        # bundled vmlinux by type ID, as for its in-tree modules.
+        args+=(MODULE_PAHOLE_FLAGS=)
+        rm -f "$m/r8125.ko" "$m/r76s_msi.ko"
+    fi
+    if [[ ${2:-} == objects ]]; then
+        case $m in
+            "$nic") file=r8125 ;;
+            "$msi") file=r76s_msi ;;
+            */rk-accel) file=rk3576_crypto ;;
+            *) file=rknpu ;;
+        esac
+        make "${args[@]}" "$file.o"
+    else
+        make "${args[@]}" modules
+        if [[ ${2:-} == compile ]]; then continue; fi
+        make "${args[@]}" INSTALL_MOD_PATH="$dest" INSTALL_MOD_STRIP=1 modules_install
+    fi
+done
+if [[ -z ${2:-} ]];then
+    cmp "$k/arch/arm64/boot/Image" "$dest/firmware/Image"
+    cmp "$k/Module.symvers" "$dest/usr/src/linux-headers-$(<"$dest/version")/Module.symvers"
+    (
+        cd "$dest"
+        v=$(<version)
+        sha256sum firmware/Image "boot/config-$v" "boot/System.map-$v" "usr/src/linux-headers-$v/Module.symvers"
+        find "lib/modules/$v" -type f -name '*.ko*' -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+    ) >"$dest/kernel-set.sha256.tmp"
+    mv "$dest/kernel-set.sha256.tmp" "$dest/kernel-set.sha256"
+fi

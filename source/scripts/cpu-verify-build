@@ -1,0 +1,32 @@
+#!/bin/bash
+# Build the existing scheduler probe and bounded Armv8-A numerical checker.
+set -euo pipefail
+cd /repo
+dir=/build/r13-onnx/cpu-verify
+mkdir -p "$dir"
+exec 8>"$dir/.lock"
+flock -n 8 || { echo 'CPU verifier build already running' >&2; exit 1; }
+[[ $(dpkg --print-architecture) == arm64 ]]
+work=$(mktemp -d "$dir/.build.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+mkdir "$work/out"
+export TMPDIR=$work
+flags=(-std=gnu11 -Wall -Wextra -Werror -Wformat=2 -O3 -fno-tree-vectorize
+    -fno-fast-math -ffp-contract=off -D_FORTIFY_SOURCE=3 -fstack-protector-strong
+    -fstack-clash-protection -mbranch-protection=standard -march=armv8-a
+    -mtune=cortex-a72.cortex-a53 "-Wl,-z,relro,-z,now" -s)
+cc "${flags[@]}" -fPIC -shared -fvisibility=hidden -Wl,-z,defs \
+    build/r76s-cpu-verify/worker.c -o "$work/out/cpu-verify-neon.so"
+cc "${flags[@]}" -fPIE -pie tests/sched-residency.c -o "$work/out/cpu-verify-residency"
+if grep -aq R76S_TEST_CORRUPT "$work/out/cpu-verify-neon.so"; then
+    echo 'Refusing to stage fault-injection build' >&2
+    exit 1
+fi
+install -m755 scripts/cpu-verify "$work/out/r76s-cpu-verify"
+sha256sum build/r76s-cpu-verify/* tests/sched-residency.c scripts/cpu-verify scripts/cpu-verify-build >"$work/out/INPUTS.sha256"
+(cd "$work/out"; sha256sum cpu-verify-{neon.so,residency} r76s-cpu-verify INPUTS.sha256 >SHA256SUMS; sha256sum -c --strict SHA256SUMS)
+if [[ -d $dir/stage ]]; then
+    mv "$dir/stage" "$dir/previous-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+fi
+mv "$work/out" "$dir/stage"
+echo 'PASS R76S native CPU numerical and wake-residency checks'

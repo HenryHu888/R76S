@@ -1,0 +1,331 @@
+#!/usr/bin/python3 -IB
+"""Short-lived HTTPS setup on the local IPv4 management bridge only.
+
+This service has no remote approval path. The active browser must still be
+present after a fresh physical K1 press. No credentials are sent to the log.
+"""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address, IPv4Interface
+import json
+import os
+from pathlib import Path
+import runpy
+import secrets
+import socket
+import ssl
+import subprocess
+import threading
+import time
+
+HERE = Path(__file__).resolve().parent
+OWNER = runpy.run_path(str(HERE/"first-login"))
+K1 = runpy.run_path(str(HERE/"k1.py"))
+RUNTIME = Path("/run/r76s-enroll")
+LIMIT = 40
+LIFETIME = 15 * 60
+
+
+class Denied(Exception):
+    """An error code selected by the server. Never reflect untrusted input."""
+
+
+def check(value, code="blocked"):
+    if not value:
+        raise Denied(code)
+
+
+def hash_password(value):
+    check(isinstance(value, str) and 12 <= len(value) <= 128 and value.isascii()
+          and value.isprintable() and value.strip() == value and ":" not in value, "invalid")
+    proc = subprocess.run(["/usr/bin/openssl", "passwd", "-6", "-stdin"],
+                          input=value.encode("ascii")+b"\n", capture_output=True,
+                          check=True, timeout=8)
+    digest = proc.stdout.strip().decode("ascii")
+    OWNER["SETUP"]["encode"]("password", digest)
+    return digest
+
+
+class Enrollment:
+    def __init__(self, edition, key, pending, claim, lifetime=LIFETIME):
+        self.edition = edition
+        self.key, self.pending, self.claim = key, pending, claim
+        self.csrf = secrets.token_urlsafe(32)
+        self.lock = threading.Lock()
+        self.end = time.monotonic() + lifetime
+        self.token = self.digest = None
+        self.approved = False
+        self.deadline = self.last_poll = 0
+        self.finished = None
+
+    def active(self):
+        return self.pending() and time.monotonic() < self.end
+
+    def status(self):
+        with self.lock:
+            check(self.active(), "closed")
+            return {"edition": self.edition, "ready": self.token is None and self.key["ready"](),
+                    "csrf": self.csrf}
+
+    def forget(self):
+        self.token = self.digest = None
+        self.approved = False
+
+    def observe(self, token):
+        try:
+            ok = self.key["wait_for_press"](hold_seconds=0.1, timeout=float(LIMIT))
+        except Exception:
+            ok = False
+        with self.lock:
+            if self.token != token:
+                return
+            now = time.monotonic()
+            if ok and self.active() and now <= self.deadline and now-self.last_poll < 7:
+                self.approved = True
+            else:
+                self.forget()
+
+    def start(self, password):
+        with self.lock:
+            check(self.active(), "closed")
+            check(self.token is None, "busy")
+            check(self.end-time.monotonic() > LIMIT+2 and self.key["ready"](), "unavailable")
+            self.digest = hash_password(password)
+            self.token = secrets.token_urlsafe(32)
+            self.last_poll = time.monotonic()
+            self.deadline = self.last_poll + LIMIT
+            threading.Thread(target=self.observe,args=(self.token,),daemon=True).start()
+            return {"token":self.token,"timeout":LIMIT}
+
+    def poll(self, token):
+        with self.lock:
+            check(isinstance(token, str) and token.isascii() and self.token is not None
+                  and secrets.compare_digest(token, self.token), "expired")
+            if self.finished is not None:
+                return {"state":"done"}
+            now = time.monotonic()
+            if now > self.deadline or not self.active():
+                self.forget()
+                return {"state":"expired"}
+            if now-self.last_poll >= 7:
+                # Retain exclusivity until the original K1 observer has exited.
+                self.digest = None
+                return {"state":"expired"}
+            self.last_poll = now
+            check(self.digest is not None, "expired")
+            if not self.approved:
+                return {"state":"waiting"}
+            try:
+                check(self.claim("password", self.digest), "closed")
+            finally:
+                self.digest = None
+            self.finished = time.monotonic()
+            return {"state":"done"}
+
+    def stopped(self):
+        with self.lock:
+            if self.finished is not None:
+                return time.monotonic() - self.finished > 4
+            if self.token and time.monotonic() > self.deadline+1:
+                self.forget()
+            return not self.active()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "R76S"
+    sys_version = ""
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, code, data, kind="application/json", redirect=None):
+        if isinstance(data, dict):
+            data = json.dumps(data,separators=(",",":")).encode("ascii")
+        self.send_response(code)
+        self.send_header("Content-Type",kind+"; charset=utf-8")
+        self.send_header("Content-Length",str(len(data)))
+        self.send_header("Cache-Control","no-store")
+        self.send_header("Connection","close")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("X-Frame-Options","DENY")
+        self.send_header("Referrer-Policy","same-origin")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'self'; connect-src 'self'; "
+                         "style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; "
+                         "form-action 'none'; base-uri 'none'")
+        if redirect:
+            self.send_header("Location",redirect)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def guard(self):
+        hosts = self.headers.get_all("Host", [])
+        check(len(hosts) == 1 and hosts[0] in self.server.hosts)
+        check("Transfer-Encoding" not in self.headers)
+        check(self.headers.get("Sec-Fetch-Site","none") in ("none","same-origin"))
+
+    def do_GET(self):
+        try:
+            self.guard()
+            if not self.server.tls:
+                return self.reply(302,b"","text/plain",self.server.origin+"/")
+            if self.path == "/api/status":
+                return self.reply(200,self.server.state.status())
+            if self.path in ("/","/enroll.js"):
+                asset = "index.html" if self.path == "/" else "enroll.js"
+                return self.reply(200,(HERE/asset).read_bytes(),
+                                  "text/html" if asset.endswith(".html") else "text/javascript")
+            self.reply(404,{"error":"invalid"})
+        except Denied as error:
+            self.reply(403,{"error":str(error)})
+
+    def do_POST(self):
+        try:
+            check(self.server.tls)
+            self.guard()
+            state = self.server.state
+            check(self.headers.get_all("Origin",[]) == [self.server.origin])
+            check(self.headers.get_all("X-R76S-CSRF",[]) == [state.csrf])
+            check(self.headers.get_content_type() == "application/json")
+            sizes = self.headers.get_all("Content-Length",[])
+            check(len(sizes)==1 and sizes[0].isdecimal() and 0 < int(sizes[0]) <= 1024)
+            data = json.loads(self.rfile.read(int(sizes[0])).decode("utf-8"))
+            check(type(data) is dict,"invalid")
+            if self.path == "/api/start" and set(data) == {"password"}:
+                result = state.start(data.pop("password"))
+            elif self.path == "/api/check" and set(data) == {"token"}:
+                result = state.poll(data["token"])
+            else:
+                raise Denied("invalid")
+            self.reply(200,result)
+        except Denied as error:
+            self.reply(409 if str(error)=="busy" else 403,{"error":str(error)})
+        except (ValueError,UnicodeError):
+            self.reply(400,{"error":"invalid"})
+        except (OSError,subprocess.SubprocessError):
+            self.reply(503,{"error":"unavailable"})
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 12
+
+    def __init__(self, address, port, interface, state, tls, origin):
+        self.state,self.tls,self.origin = state,tls,origin
+        self.tickets=threading.BoundedSemaphore(8)
+        self.network = address.network
+        super().__init__((str(address.ip),port),Handler,bind_and_activate=False)
+        try:
+            self.socket.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,interface.encode()+b"\0")
+            self.server_bind()
+            self.server_activate()
+            self.hosts = {str(address.ip)+":"+str(self.server_port)}
+            if self.server_port in (80,443):
+                self.hosts.add(str(address.ip))
+            self.timeout = 0.5
+        except Exception:
+            self.server_close()
+            raise
+
+    def server_bind(self):
+        # Avoid reverse DNS during early boot.
+        self.socket.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        self.socket.bind(self.server_address)
+        self.server_address = self.socket.getsockname()
+        self.server_name, self.server_port = self.server_address
+
+    def verify_request(self, sock, addr):
+        return IPv4Address(addr[0]) in self.network
+
+    def process_request(self, sock, addr):
+        if not self.tickets.acquire(blocking=False):
+            sock.close()
+            return
+        try:
+            super().process_request(sock,addr)
+        except Exception:
+            self.tickets.release()
+            raise
+
+    def process_request_thread(self, sock, addr):
+        try:
+            sock.settimeout(5)
+            if self.tls:
+                sock = self.tls.wrap_socket(sock,server_side=True,do_handshake_on_connect=False)
+            super().process_request_thread(sock,addr)
+        except OSError:
+            sock.close()
+        finally:
+            self.tickets.release()
+
+    def handle_error(self, request, client_address):
+        # TLS probes or malformed requests are not diagnostic content.
+        pass
+
+
+def address():
+    if Path("/sys/class/net/lan/master").resolve().name != "vmbr0":
+        return None
+    proc = subprocess.run(["/usr/bin/ip","-j","-4","addr","show","dev","vmbr0","scope","global"],
+                          capture_output=True,timeout=4)
+    if not proc.returncode:
+        for iface in json.loads(proc.stdout):
+            for info in iface.get("addr_info",[]):
+                ip = IPv4Interface(f"{info['local']}/{info['prefixlen']}")
+                if not ip.ip.is_unspecified and ip.network.prefixlen > 0:
+                    return ip
+    return None
+
+
+def certificate(directory, ip):
+    key, cert = directory/"setup.key",directory/"setup.crt"
+    subprocess.run(["/usr/bin/openssl","req","-x509","-newkey","ec",
+                    "-pkeyopt","ec_paramgen_curve:prime256v1","-noenc","-days","7",
+                    "-subj","/CN=NanoPi R76S initial setup","-addext",f"subjectAltName=IP:{ip}",
+                    "-keyout",str(key),"-out",str(cert)],check=True,timeout=30,capture_output=True)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert,key)
+    key.unlink()
+    return ctx
+
+
+def main():
+    os.umask(0o077)
+    if os.geteuid() != 0 or not OWNER["MARKER"].exists():
+        return
+    if Path("/etc/r76s/public-release").read_text().strip()!="R13-RC7.1":
+        return
+    edition=Path("/etc/r76s/edition").read_text().strip()
+    if edition not in ("pve","debian"):
+        return
+    state = Enrollment(edition,K1,OWNER["MARKER"].exists,OWNER["commit"])
+    while not state.stopped():
+        addr = address()
+        if addr is None:
+            time.sleep(2)
+            continue
+        ctx = certificate(RUNTIME,addr.ip)
+        origin = f"https://{addr.ip}"
+        with Server(addr,443,"vmbr0",state,ctx,origin) as server:
+            redirect = None
+            try:
+                redirect = Server(addr,80,"vmbr0",state,None,origin)
+                threading.Thread(target=redirect.serve_forever,daemon=True).start()
+            except OSError:
+                pass
+            try:
+                next_check = time.monotonic()+8
+                while not state.stopped():
+                    server.handle_request()
+                    if time.monotonic() >= next_check:
+                        if address()!=addr:
+                            break
+                        next_check = time.monotonic()+8
+            finally:
+                if redirect:
+                    redirect.shutdown()
+                    redirect.server_close()
+
+
+if __name__=="__main__":
+    main()

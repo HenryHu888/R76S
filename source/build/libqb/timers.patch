@@ -1,0 +1,53 @@
+Description: Count elapsed timers separately for each event loop
+ The pmxcfs IPC server and CFS service loop run in separate threads. A
+ process-wide counter lets either loop reset the other's dispatch count.
+ A loop can then wait for input despite having just queued a timer job.
+ Keep this per-poll result in the owning timer source, private to libqb.
+ No exported interface or application data structure changes.
+Origin: vendor, R76S build
+Forwarded: no
+Last-Update: 2026-12-26
+
+--- a/lib/loop_timerlist.c
++++ b/lib/loop_timerlist.c
+@@ -45,6 +45,7 @@
+ 	qb_array_t *timers;
+ 	size_t timer_entry_count;
+ 	pthread_mutex_t lock;
++	int32_t expired_timers;
+ };
+ 
+ static void
+@@ -58,28 +59,28 @@
+ 	timer->state = QB_POLL_ENTRY_EMPTY;
+ }
+ 
+-static int32_t expired_timers;
+ static void
+ make_job_from_tmo(void *data)
+ {
+ 	struct qb_loop_timer *t = (struct qb_loop_timer *)data;
+ 	struct qb_loop *l = t->item.source->l;
++	struct qb_timer_source *ts = (struct qb_timer_source *)t->item.source;
+ 
+ 	assert(t->state == QB_POLL_ENTRY_ACTIVE);
+ 	qb_loop_level_item_add(&l->level[t->p], &t->item);
+ 	t->state = QB_POLL_ENTRY_JOBLIST;
+-	expired_timers++;
++	ts->expired_timers++;
+ }
+ 
+ static int32_t
+ expire_the_timers(struct qb_loop_source *s, int32_t ms_timeout)
+ {
+ 	struct qb_timer_source *ts = (struct qb_timer_source *)s;
+-	expired_timers = 0;
++	ts->expired_timers = 0;
+ 	if (timerlist_expire(&ts->timerlist) != 0) {
+ 		qb_util_log(LOG_ERR, "timerlist_expire failed");
+ 	}
+-	return expired_timers;
++	return ts->expired_timers;
+ }
+ 
+ int32_t

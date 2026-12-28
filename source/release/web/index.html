@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex,nofollow">
+  <title>首次设置 · NanoPi R76S</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: #152d2b;
+      background: #eff5f2;
+      --ink: #152d2b;
+      --muted: #516964;
+      --green: #09634e;
+      --line: #dce7e1;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      min-height: 100svh;
+      display: grid;
+      place-items: center;
+      padding: clamp(16px, 5vh, 64px) 16px;
+      background: radial-gradient(ellipse at 30% 0%, #def0e7, transparent 58%),
+                  radial-gradient(ellipse at 100% 100%, #e0ebee, transparent 50%);
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+    }
+    main {
+      width: min(100%, 456px);
+      min-width: 0;
+      padding: 30px clamp(22px, 6vw, 38px) 36px;
+      background: #fff;
+      border: 1px solid #d7e6de;
+      border-radius: 24px;
+      box-shadow: 0 22px 64px -32px #1e493c45, 0 2px 5px #24473706;
+    }
+    header, .brand, .action, .time { display: flex; align-items: center; }
+    header {
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 22px;
+      margin-bottom: 26px;
+      border-bottom: 1px solid var(--line);
+    }
+    .brand { gap: 10px; font-size: 17px; font-weight: 660; letter-spacing: -.25px; }
+    .mark { width: 32px; height: 32px; flex: none; }
+    #edition {
+      border-radius: 8px;
+      padding: 3px 9px;
+      font-size: 12px;
+      font-weight: 650;
+      letter-spacing: .4px;
+      background: #e9f5ee;
+      color: #24624b;
+    }
+    h1 { margin: 0; font-size: clamp(23px, 6vw, 28px); line-height: 1.35; letter-spacing: -.55px; }
+    h1:focus { outline: none; }
+    p { font-size: 15px; margin: 10px 0 0; color: var(--muted); }
+    strong { color: var(--ink); font-weight: 650; }
+    form, .action { margin-top: 24px; }
+    label { display: block; font-size: 14px; font-weight: 600; margin: 18px 0 7px; }
+    input, button { font: inherit; }
+    input {
+      appearance: none;
+      width: 100%;
+      border: 1px solid #bdcec7;
+      border-radius: 11px;
+      background: #fbfdfc;
+      color: var(--ink);
+      font-size: 17px;
+      letter-spacing: 2px;
+      padding: 10px 13px;
+      min-height: 49px;
+    }
+    input:focus { outline: none; border-color: var(--green); box-shadow: 0 0 0 3px #09634e1a; }
+    input[aria-invalid="true"] { border-color: #af392c; box-shadow: 0 0 0 3px #af392c14; }
+    #rules, #feedback { margin-top: 8px; font-size: 13px; line-height: 1.65; }
+    #feedback { color: #a22e1d; font-weight: 540; }
+    .action {
+      justify-content: center;
+      gap: 9px;
+      width: 100%;
+      padding: 13px;
+      min-height: 50px;
+      border: none;
+      border-radius: 12px;
+      background: var(--green);
+      color: white;
+      font-size: 16px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .action:hover { background: #08533f; }
+    .action:focus-visible { outline: 3px solid #1e8973; outline-offset: 4px; }
+    .action:disabled { background: #5d7a71; cursor: wait; }
+    .action svg { width: 18px; height: 18px; }
+    .note, .command {
+      margin-top: 20px;
+      border-radius: 12px;
+      padding: 16px;
+      color: #165443;
+      background: #edf7f0;
+    }
+    .note { font-size: 15px; }
+    .time { justify-content: space-between; color: var(--muted); margin-top: 24px; font-size: 14px; }
+    #remaining { color: var(--green); font-size: 24px; font-variant-numeric: tabular-nums; }
+    progress {
+      appearance: none;
+      display: block;
+      margin: 6px 0;
+      width: 100%;
+      height: 6px;
+      border: 0;
+      background: #e3ede8;
+      border-radius: 6px;
+      overflow: hidden;
+      accent-color: var(--green);
+    }
+    progress::-webkit-progress-bar { background: #e3ede8; }
+    progress::-webkit-progress-value { background: var(--green); }
+    progress::-moz-progress-bar { background: var(--green); }
+    .command { display: block; overflow-wrap: anywhere; font-size: 15px; user-select: all; }
+    .success { display: block; width: 46px; height: 46px; margin-bottom: 18px; }
+    @media (max-width: 360px) {
+      body { padding: 12px; }
+      main { padding: 22px 18px 26px; border-radius: 18px; }
+      .brand { gap: 7px; font-size: 15px; }
+      .mark { width: 26px; height: 26px; }
+      header { margin-bottom: 20px; padding-bottom: 16px; gap: 5px; }
+      #edition { padding: 3px 6px; }
+    }
+  </style>
+  <script src="/enroll.js" defer></script>
+</head>
+<body>
+  <main aria-labelledby="heading">
+    <header>
+      <div class="brand">
+        <svg class="mark" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <rect width="32" height="32" rx="9" fill="#09634e"/>
+          <path d="M8 23V9h9.5a4.5 4.5 0 0 1 0 9H14l5 5M8 14h4" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="24" cy="23" r="2" fill="#abedbb"/>
+        </svg>
+        <span>NanoPi R76S</span>
+      </div>
+      <span id="edition" hidden></span>
+    </header>
+    <svg class="success" id="success" viewBox="0 0 48 48" fill="none" aria-hidden="true" hidden>
+      <circle cx="24" cy="24" r="24" fill="#e4f6e9"/>
+      <path d="m14 24 7 7 13-14" stroke="#09634e" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <div aria-live="polite" aria-atomic="true">
+      <h1 id="heading" tabindex="-1">首次设置</h1>
+      <p id="message">正在检查设备状态…</p>
+    </div>
+    <noscript><p>请启用浏览器的 JavaScript 后刷新页面。</p></noscript>
+    <form id="enroll" method="post" autocomplete="off" novalidate hidden>
+      <label for="password">新密码</label>
+      <input type="password" id="password" required autocomplete="new-password" autocapitalize="none" spellcheck="false" aria-describedby="rules feedback">
+      <p id="rules">使用 12 至 128 个可打印 ASCII 字符，可包含英文字母、数字和符号。不能有冒号，空格只能放在中间。</p>
+      <label for="confirm">确认新密码</label>
+      <input type="password" id="confirm" required autocomplete="new-password" autocapitalize="none" spellcheck="false" aria-describedby="feedback">
+      <p id="feedback" role="alert" hidden></p>
+      <button class="action" id="submit" type="submit">
+        设置管理员密码
+        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M3 10h14m-6-6 6 6-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </form>
+    <div id="waiting" hidden>
+      <p class="note" id="instruction"></p>
+      <div class="time"><span>剩余确认时间</span><strong id="remaining"></strong></div>
+      <progress id="countdown" max="40" value="40" aria-label="剩余确认秒数"></progress>
+    </div>
+    <button class="action" id="retry" type="button" hidden>重新检查</button>
+    <a class="action" id="login" referrerpolicy="no-referrer" hidden>打开 PVE 管理界面</a>
+    <code class="command" id="ssh" hidden></code>
+  </main>
+</body>
+</html>

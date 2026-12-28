@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+cd /var/tmp/r76s-onnx-test
+python3 model.py r76s-rgb.onnx
+echo 'f0dbb1534dd160fdc2e1553f06fcaa8648645bc7edc318891179f83b63dd944e  r76s-rgb.onnx' | sha256sum -c --strict
+read -r -a flags <<<"$(pkg-config --cflags --libs gstreamer-app-1.0 gstreamer-analytics-1.0)"
+gcc -std=gnu11 -O2 -Wall -Wextra -Wformat=2 -Werror -march=armv8-a -mtune=cortex-a72.cortex-a53 \
+    -fstack-protector-strong -D_FORTIFY_SOURCE=3 -fPIE -pie -Wl,-z,relro,-z,now \
+    check.c "${flags[@]}" -lm -o r76s-onnx-check
+sha256sum r76s-onnx-check

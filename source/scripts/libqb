@@ -1,0 +1,43 @@
+#!/bin/bash
+# Build the trixie package with one private timer-source accounting change.
+# Rebuild in a temporary directory and retain Debian's tests and symbol checks.
+set -euo pipefail
+cd /build
+[[ $(dpkg --print-architecture) == arm64 ]]
+d=/repo/work/downloads
+version=2.0.8-2+b1+r76s1
+install -d stage
+temp=$(mktemp -d /build/.libqb.XXXXXX)
+trap 'rm -rf -- "$temp"' EXIT
+cd "$d"
+awk '$2~/^libqb_/ {print $1"  "$2}' /repo/config/sources.lock |sha256sum -c --strict
+cd "$temp"
+tar -xf "$d/libqb_2.0.8.orig.tar.xz" --no-same-owner
+cd libqb-2.0.8
+tar -xf "$d/libqb_2.0.8-2.debian.tar.xz" --no-same-owner
+[[ $(dpkg-parsechangelog -S Version) == 2.0.8-2 ]]
+cp /repo/build/libqb/timers.patch debian/patches/r76s-per-loop-timer.patch
+echo r76s-per-loop-timer.patch >>debian/patches/series
+{ cat /repo/build/libqb/changelog; echo; cat debian/changelog; } >debian/newlog
+mv debian/{newlog,changelog}
+[[ $(dpkg-parsechangelog -S Version) == "$version" ]]
+dpkg-checkbuilddeps
+export DEB_BUILD_OPTIONS=parallel=2
+dpkg-buildpackage -B -us -uc --no-sign
+cd ..
+mkdir stage
+for p in libqb100 libqb-dev;do
+    f=${p}_${version}_arm64.deb
+    [[ $(dpkg-deb -f "$f" Package) == "$p" && $(dpkg-deb -f "$f" Version) == "$version" ]]
+    dpkg-deb -x "$f" stage
+    cp "$f" stage/
+    sha256sum "$f"
+done
+so=stage/usr/lib/aarch64-linux-gnu/libqb.so.100
+[[ -f $so && ! -e stage/DEBIAN ]]
+readelf -d "$so" |grep -F 'Library soname: [libqb.so.100]'
+sha256sum "$so"
+cp /repo/build/libqb/timers.patch stage/
+install -d /build/stage/libqb
+rsync -a --delete stage/ /build/stage/libqb/
+echo "PASS Debian libqb $version tests, ARM64 build and SONAME"

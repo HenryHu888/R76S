@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p dist work/logs work/downloads
+case "${1:-}" in
+init)
+    docker build -t r76s-builder:trixie build
+    docker volume create r76s-build-data >/dev/null
+    docker run -d --name r76s-build --cap-add=SYS_ADMIN --cap-add=MKNOD \
+        --mount "type=bind,src=$PWD,dst=/repo,readonly" \
+        --mount "type=bind,src=$PWD/dist,dst=/output" \
+        --mount type=volume,src=r76s-build-data,dst=/build \
+        --init r76s-builder:trixie sleep infinity
+    ;;
+stop) docker stop r76s-build >/dev/null; docker rm r76s-build >/dev/null ;;
+*) exec docker exec -i r76s-build "$@" ;;
+esac

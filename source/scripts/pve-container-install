@@ -1,0 +1,81 @@
+#!/bin/bash
+# Restrict the change to a matched, offline R13 PVE staging root. Do not divert
+# Perl modules or run an updater at boot. A later Debian revision takes over.
+set -euo pipefail
+umask 022
+export LC_ALL=C SOURCE_DATE_EPOCH=1798329600
+root=${1:?offline R13 PVE staging root}
+repo=$(dirname "$(dirname "$(readlink -e "$0")")")
+version=6.1.30-0+r76s1
+archive=pve-container_6.1.30_all.deb
+upstream=9ceeaebe62bec3347ddae1ee88daabb4e320335b16c75d32c955ea4a6fe64b86
+before=ed9713c8c68f2e203f1367216c8703d6cccc36266d3b40b254beb054c1cb4805
+manager=a963157ddb6fe4c725cf5bb7120430ccbf9ee87bee5875083508111e01ef59ef
+change=af464c79ae3551c329dc747d7b4bb28dbf8da5b7f53171b4104d989d5aa33d48
+after=0f79dc8bc7bc600de691e8b6bfe62fb1b0eaa2bc1d6aa7a62dad7e75400f728e
+debsha=e8876238f964295a143fa8a55b8d9e63697f7f3517664c9a667867151eace3e2
+leaf=usr/share/perl5/PVE/VZDump/LXC.pm
+doc=usr/share/doc/pve-container/r76s-vzdump.patch
+die() { echo "R13 PVE backup: $*. Review the patch before staging." >&2; exit 1; }
+digest() {
+    [[ -f $2 && ! -L $2 && $(sha256sum < "$2" |cut -d' ' -f1) == "$1" ]] || die "unexpected SHA256 for $2"
+}
+module() {
+    local owner=$1 expected=$2 path=$3 hash=$4 actual
+    # shellcheck disable=SC2016
+    actual=$(chroot "$root" dpkg-query -W -f='${db:Status-Abbrev}${Version}' "$owner")
+    [[ $actual == "ii $expected" ]] || die "expected installed $owner $expected, got $actual"
+    [[ $(chroot "$root" dpkg-query -S "/$path") == "$owner: /$path" &&
+       $(readlink -e "$root/$path") == "$root/$path" &&
+       $(stat -c '%u:%g:%a:%h' "$root/$path") == 0:0:644:1 ]] || die "package ownership or file mode changed for $path"
+    digest "$hash" "$root/$path"
+}
+[[ -f /.dockerenv && $EUID == 0 && $root == /build/images/pve-root && $(readlink -e "$root") == "$root" &&
+   ! $root -ef /build/rootfs/pve && ! $root/$leaf -ef /build/rootfs/pve/$leaf &&
+   $(readlink -e "$root/tmp") == "$root/tmp" && $(<"$root/etc/r76s/edition") == pve &&
+   $(<"$root/etc/r76s/image-revision") == 13 ]] || die "only the offline R13 PVE staging root is allowed"
+module pve-container 6.1.30 "$leaf" "$before"
+module pve-manager 9.3.1 usr/share/perl5/PVE/VZDump.pm "$manager"
+[[ $(awk -v name="$archive" '$2==name {print $1}' "$repo/config/sources.lock") == "$upstream" ]] ||
+    die "the upstream binary is missing from sources.lock or has changed"
+tmp=$(mktemp -d "$root/tmp/r76s-vzdump.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+chroot "$root" dpkg --verify pve-container > "$tmp/verify"
+[[ ! -s $tmp/verify ]] || die "staged pve-container has local changes"
+cp "$repo/work/downloads/$archive" "$tmp/upstream.deb"
+cp "$repo/build/pve-container/vzdump.patch" "$tmp/change.patch"
+digest "$upstream" "$tmp/upstream.deb"
+digest "$change" "$tmp/change.patch"
+dpkg-deb --raw-extract "$tmp/upstream.deb" "$tmp/pkg"
+deb=pve-container_${version}_all.deb
+(
+    cd "$tmp/pkg"
+    cmp "$leaf" "$root/$leaf"
+    for i in postinst postrm triggers conffiles md5sums; do
+        cmp "DEBIAN/$i" "$root/var/lib/dpkg/info/pve-container.$i"
+    done
+    md5sum --strict --quiet -c DEBIAN/md5sums
+    patch -s --fuzz=0 --forward --batch -p1 <"$tmp/change.patch"
+    digest "$after" "$leaf"
+    install -m0644 "$tmp/change.patch" "$doc"
+    # Regenerate package metadata in the extracted archive only.
+    md5=$(md5sum "$leaf" |cut -d' ' -f1)
+    sed -i "\\|  $leaf\$|s/^[[:xdigit:]]\{32\}/$md5/" DEBIAN/md5sums
+    md5sum "$doc" >>DEBIAN/md5sums
+    md5sum --strict --quiet -c DEBIAN/md5sums
+    size=$(awk '/^Installed-Size:/ {print $2}' DEBIAN/control)
+    size=$((size+($(stat -c%s "$doc")+1023)/1024+($(stat -c%s "$leaf")+1023)/1024-($(stat -c%s "$root/$leaf")+1023)/1024))
+    sed -i -e "s/^Version: 6[.]1[.]30$/Version: $version/" \
+        -e "s/^Installed-Size:.*/Installed-Size: $size/" \
+        -e 's/^Maintainer: /Maintainer: R76S image builder <root@localhost>\nX-Original-Maintainer: /' DEBIAN/control
+    printf 'X-R76S-Upstream-SHA256: %s\n' "$upstream" >>DEBIAN/control
+    dpkg-deb --root-owner-group --threads-max=1 -Zxz -z6 --build . "$tmp/$deb"
+)
+digest "$debsha" "$tmp/$deb"
+chroot "$root" dpkg --install "/tmp/${tmp##*/}/$deb"
+module pve-container "$version" "$leaf" "$after"
+module pve-manager 9.3.1 usr/share/perl5/PVE/VZDump.pm "$manager"
+digest "$change" "$root/$doc"
+chroot "$root" dpkg --verify pve-container > "$tmp/verify"
+[[ ! -s $tmp/verify ]] || die "installed package integrity check failed"
+echo "PASS R13 pve-container $version, packaged LXC suspend probe, SHA256 $debsha"

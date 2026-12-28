@@ -1,0 +1,129 @@
+#!/bin/bash
+# Build real, matching OpenZFS modules for one OS and one board kernel.
+set -euo pipefail
+case $1 in
+    lts) k=/build/src/lts-final ;;
+    bsp) k=/build/src/linux-bsp ;;
+    *) exit 2 ;;
+esac
+cd /build/src
+version=$(<"$k/include/config/kernel.release")
+[[ $version == 6.*-r76s* && -s $k/Module.symvers && -s $k/vmlinux ]]
+kernel_sha=$(sha256sum "$k/arch/arm64/boot/Image" | cut -d' ' -f1)
+if [[ -e /build/stage/$1/version ]]; then
+    [[ $version == "$(<"/build/stage/$1/version")" ]]
+    cmp "$k/arch/arm64/boot/Image" "/build/stage/$1/firmware/Image"
+fi
+case $2 in
+    pve)
+        zv=2.4.4
+        mkdir -p "zfs-$1"
+        cd "zfs-$1"
+        if [[ ! -s configure ]]; then
+            tar xzf /repo/work/downloads/zfs-2.4.4.tar.gz --strip-components=1
+            ./autogen.sh
+        fi
+        ;;
+    debian)
+        zv=2.4.5
+        if [[ ! -e deb-zfs/usr/src/zfs-2.4.5/configure ]]; then
+            dpkg-deb -x /repo/work/downloads/zfs-2.4.5-dkms.deb deb-zfs
+        fi
+        if [[ ! -d zfs-debian-$1 ]]; then cp -a deb-zfs/usr/src/zfs-2.4.5 "zfs-debian-$1"; fi
+        cd "zfs-debian-$1"
+        ;;
+    *) exit 2 ;;
+esac
+# shellcheck disable=SC2016
+userland=$(chroot "/build/rootfs/$2" dpkg-query -W -f='${Version}' zfsutils-linux)
+[[ $userland == "$zv"-* ]]
+dest=/build/stage/zfs-$2-$1
+rm -rf "$dest"
+export ARCH=arm64
+if [[ ${3:-} != relink ]]; then
+    ./configure --with-config=kernel --with-linux="$k" --with-linux-obj="$k" \
+        --disable-debug --disable-dependency-tracking --disable-silent-rules
+fi
+extra=()
+if [[ $1 == bsp ]]; then
+    # See external-modules. Keep split BTF against this exact 6.12 kernel.
+    rm -f module/{spl,zfs}.ko
+    extra+=(MODULE_PAHOLE_FLAGS=)
+fi
+make -j"${JOBS:-4}" "${extra[@]}"
+into="$dest/usr/lib/modules/$version/extra/zfs"
+mkdir -p "$into"
+while read -r m; do
+    install -m644 "$m" "$into/"
+    out="$into/${m##*/}"
+    if [[ $1 == bsp ]]; then
+        sections=$(readelf -S "$out")
+        [[ $sections == *'.BTF '* && $sections != *'.BTF.base'* ]]
+    fi
+    strip --strip-debug "$out"
+    [[ $(modinfo -F vermagic "$out") == "$version "* ]]
+    if grep -qx 'CONFIG_MODULE_COMPRESS_ZSTD=y' "$k/.config"; then
+        zstd -q -T1 -10 -f --rm "$out"
+    fi
+done < <(find module -type f -name '*.ko')
+module=$(find "$into" -name 'zfs.ko*' -print -quit)
+[[ $module && $(modinfo -F version "$module") == "$zv"* ]]
+modinfo -F version "$module"
+# Keep the previous kernel bootable across dpkg installs and removals.
+[[ $version =~ ^[0-9][a-z0-9.+-]*$ ]]
+pkg=r76s-zfs-modules-$1-$version
+install -Dm644 LICENSE "$dest/usr/share/doc/$pkg/copyright"
+install -Dm644 NOTICE "$dest/usr/share/doc/$pkg/NOTICE"
+install -d "$dest/DEBIAN"
+cat >"$dest/DEBIAN/control" <<EOF
+Package: $pkg
+Architecture: arm64
+Version: $zv-1+${version//-/+}
+X-R76S-Kernel-SHA256: $kernel_sha
+Section: kernel
+Priority: optional
+Maintainer: R76S Local Build <root@localhost>
+Provides: zfs-modules (= $zv)
+Depends: kmod
+Description: OpenZFS $zv modules for NanoPi R76S $version
+ Contains the kernel modules compiled directly against this kernel's symbols.
+EOF
+# An ABI suffix alone does not identify the BTF base. A stale or partial
+# kernel install must fail before dpkg replaces any working modules.
+(
+    cd "/build/stage/$1"
+    cat <<'SH'
+#!/bin/sh
+set -eu
+case "$1" in
+    install|upgrade) ;;
+    *) exit 0 ;;
+esac
+SH
+    printf 'edition=%s\nwant_zfs=%s\n' "$2" "$zv"
+    cat <<'SH'
+test "$(cat /etc/r76s/edition)" = "$edition" || {
+    echo "Wrong R76S edition. This module package is for $edition." >&2
+    exit 1
+}
+case "$(dpkg-query -W -f='${Version}' zfsutils-linux)" in
+    "$want_zfs"-*) ;;
+    *) echo "Expected zfsutils-linux $want_zfs for these kernel modules." >&2; exit 1 ;;
+esac
+cd /
+sha256sum --quiet --strict -c - <<'CHECKS'
+SH
+    sha256sum "boot/config-$version" "boot/System.map-$version" "usr/src/linux-headers-$version/Module.symvers"
+    sha256sum lib/modules/"$version"/modules.{order,builtin} | sed 's|  lib/|  usr/lib/|'
+    echo CHECKS
+) >"$dest/DEBIAN/preinst"
+chmod 755 "$dest/DEBIAN/preinst"
+cat > "$dest/DEBIAN/postinst" <<EOF
+#!/bin/sh
+set -e
+depmod -a "$version"
+EOF
+cp "$dest/DEBIAN/postinst" "$dest/DEBIAN/postrm"
+chmod 755 "$dest"/DEBIAN/post*
+(cd "$dest"; find usr -type f -print0 | xargs -0 md5sum >DEBIAN/md5sums)
+dpkg-deb --root-owner-group -Znone -b "$dest" "$dest.deb"

@@ -1,0 +1,392 @@
+#!/usr/bin/python3
+"""Observe pre-existing R76S radio traffic without scanning, pairing or changing radio state."""
+import argparse
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import signal
+import struct
+import subprocess as sp
+import sys
+import time
+
+RADIO = "/usr/local/sbin/r76s-radio"
+SYS = Path("/sys")
+SERIAL = {"uart5": ("2ad80000", (11, 12)), "uart6": ("2ad90000", (13, 14))}
+ERR = ("fe", "pe", "brk", "oe", "bo")
+ENV = {"LC_ALL": "C", "PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
+IW = "/usr/sbin/iw"
+HCI = "/usr/bin/hciconfig"
+JOURNAL = "/usr/bin/journalctl"
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def query(args):
+    # Keep raw output (SSID, station addresses, controller identity and kernel log)
+    # out of the report, including command errors.
+    try:
+        result = sp.run(args, env=ENV, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.DEVNULL,
+                        text=True, errors="replace", timeout=5)
+    except (sp.SubprocessError, OSError):
+        raise ValueError(Path(args[0]).name + " unavailable or timed out") from None
+    require(result.returncode == 0, Path(args[0]).name + " local query failed")
+    return result.stdout
+
+
+def one(expr, text, label):
+    matches = list(re.finditer(expr, text, re.M))
+    require(len(matches) == 1, "missing or ambiguous " + label)
+    return matches[0]
+
+
+def saved_field(text, key, required=True):
+    rows = re.findall(r"(?m)^[ \t]*" + re.escape(key) + r":[ \t]+(\d+)[ \t]*$", text)
+    if not rows and not required:
+        return None
+    require(len(rows) == 1, "missing or ambiguous " + key)
+    return int(rows[0])
+
+
+def real(path):
+    try:
+        return path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+
+
+def below(path, parent):
+    child = real(path)
+    return child is not None and parent is not None and (child == parent or parent in child.parents)
+
+
+def wifi_device(sysfs=SYS):
+    mmc = real(sysfs / "bus/platform/devices/2a320000.mmc")
+    devices = []
+    for path in (sysfs / "bus/sdio/devices").glob("mmc*:*:1"):
+        match = re.fullmatch(r"(mmc\d{1,3}):[0-9a-fA-F]{4}:1", path.name)
+        if not match or not below(path, mmc):
+            continue
+        if (path / "vendor").read_text().strip().lower() != "0x024c":
+            continue
+        if (path / "device").read_text().strip().lower() != "0xc822":
+            continue
+        driver = real(path / "driver")
+        require(driver and driver.name in ("rtw88_8822cs", "rtw_8822cs"), "missing RTL8822CS SDIO driver")
+        devices.append((match[1], real(path)))
+    require(len(devices) == 1, "expected one RTL8822CS at 2a320000.mmc")
+    return devices[0]
+
+
+def wifi_interface(sysfs=SYS):
+    _, device = wifi_device(sysfs)
+    interfaces = [dev for dev in (sysfs / "class/net").iterdir()
+                  if (dev / "phy80211").is_dir() and below(dev / "device", device)]
+    require(len(interfaces) == 1, "expected one interface on the onboard radio")
+    dev = interfaces[0]
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}", dev.name), "invalid network device name")
+    return dev
+
+
+def boot_events(log, host):
+    require(re.fullmatch(r"mmc\d{1,3}", host), "invalid SDIO host")
+    selected = [row for row in log.splitlines() if "2a320000.mmc:" in row or
+                re.search(r"\b" + host + r"(?::|\s)", row)]
+    return {"enumerations": sum(bool(re.search(r"\bnew .*\bSDIO card at address\b", r)) for r in selected),
+            "cmd11_timeout": sum(bool(re.search(r"CMD11.*(?:timeout|timed out)", r, re.I)) for r in selected),
+            "command_timeout": sum("Timeout sending command" in r for r in selected),
+            "uhs_failure": sum(bool(re.search(r"UHS init failed|tuning execution failed", r, re.I))
+                               for r in selected),
+            "sdr104": sum("SDR104 SDIO card" in r for r in selected)}
+
+
+def require_sdio(status, events):
+    wifi = status["wifi"]
+    require(all(wifi[k] for k in ("controller", "rtl8822cs", "rtw88", "interface")), "SDIO binding missing")
+    require(events["enumerations"] == events["sdr104"] == 1, "missing or repeated SDR104 enumeration")
+    require(not any(events[k] for k in ("cmd11_timeout", "command_timeout", "uhs_failure")),
+            "SDIO command, tuning or voltage switch failed")
+    require(wifi["width_bits"] == 4 and wifi["signal_V"] == "1.80" and wifi["timing"] == "sd uhs SDR104",
+            "not in 4-bit 1.80 V SDR104")
+    actual = wifi["actual_clock_Hz"]
+    require(wifi["clock_Hz"] == 200000000 and actual is not None and 50000000 < actual <= 200000000,
+            "200 MHz request and active high-speed bus clock required")
+
+
+def channel(info, role):
+    kind = one(r"^[ \t]*type[ \t]+(\S+)[ \t]*$", info, "interface mode")[1]
+    require(kind == {"station": "managed", "ap": "AP"}[role], "incorrect Wi-Fi role")
+    ch = one(r"^[ \t]*channel[ \t]+(\d+) \((\d+) MHz\)", info, "active primary channel")
+    index, mhz = int(ch[1]), int(ch[2])
+    if (1 <= index <= 13 and mhz == 2407 + 5 * index) or (index == 14 and mhz == 2484):
+        band = "2.4"
+    elif 30 <= index <= 177 and mhz == 5000 + 5 * index:
+        band = "5"
+    else:
+        raise ValueError("unknown or inconsistent RTL8822CS primary frequency")
+    return {"role": role, "channel": index, "frequency_MHz": mhz, "band_GHz": band}
+
+
+def station(info, dump, role, expected_band, iface):
+    result = channel(info, role)
+    require(result["band_GHz"] == expected_band, "connected on the wrong band")
+    # Require one controlled peer. An aggregate increase across several peers
+    # cannot prove that any one authorized station passed bidirectional traffic.
+    header = one(r"^Station ((?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}) \(on ([^)]*)\)", dump, "station")
+    require(header[2] == iface and header[1] != "00:00:00:00:00:00" and not int(header[1][:2], 16) & 1,
+            "invalid station or interface")
+    for key in ("authenticated", "associated", "authorized"):
+        require(one(r"^[ \t]*" + key + r":[ \t]+(\S+)[ \t]*$", dump, key)[1] == "yes",
+                "station is not " + key)
+    for key in ("rx bytes", "tx bytes", "rx packets", "tx packets", "rx drop misc", "tx failed", "tx retries"):
+        result[key.replace(" ", "_")] = saved_field(dump, key, key in ("rx bytes", "tx bytes", "rx packets", "tx packets"))
+    result["connected_s"] = int(one(r"^[ \t]*connected time:[ \t]+(\d+) seconds", dump, "connection age")[1])
+    signal_dbm = re.search(r"(?m)^[ \t]*signal:[ \t]+(-?\d+)(?:[ \t]+\[[^\]]+\])?[ \t]+dBm", dump)
+    result["signal_dBm"] = int(signal_dbm[1]) if signal_dbm else None
+    since = re.search(r"(?m)^[ \t]*associated at \[boottime\]:[ \t]+([\d.]+)s", dump)
+    identity = (header[1].lower(), since[1] if since else None)
+    return identity, result
+
+
+def wifi_sample(role, band):
+    dev = wifi_interface()
+    info = query([IW, "dev", dev.name, "info"])
+    dump = query([IW, "dev", dev.name, "station", "dump"])
+    identity, row = station(info, dump, role, band, dev.name)
+    counters = dev / "statistics"
+    for key in ("tx_bytes", "rx_bytes", "tx_errors", "rx_errors", "tx_dropped", "rx_dropped"):
+        row["interface_" + key] = int((counters / key).read_text())
+    return (identity, int((dev / "ifindex").read_text())), row
+
+
+def hci_device(sysfs=SYS):
+    uart = real(sysfs / "bus/platform/devices/2ad80000.serial")
+    devices = []
+    for dev in (sysfs / "bus/serial/devices").glob("*"):
+        if not below(dev, uart):
+            continue
+        if b"realtek,rtl8822cs-bt" not in (dev / "of_node/compatible").read_bytes().split(b"\0"):
+            continue
+        driver = real(dev / "driver")
+        require(driver and driver.name == "hci_uart_h5", "Bluetooth H5 driver missing")
+        for ctrl in (sysfs / "class/bluetooth").glob("hci*"):
+            if re.fullmatch(r"hci[0-9]+", ctrl.name) and below(ctrl, real(dev)):
+                devices.append(ctrl)
+    require(len(devices) == 1, "expected one RTL8822CS HCI attached to UART5")
+    return devices[0]
+
+
+def hci_stats(text, name):
+    one(r"^" + re.escape(name) + r":\s+Type:\s+\S+\s+Bus:\s+UART[ \t]*$", text, "UART HCI")
+    require(re.search(r"(?m)^[ \t]*UP RUNNING\b", text), "HCI is down")
+    values = {}
+    for direction, key in (("RX", "events"), ("TX", "commands")):
+        fields = ("bytes", "acl", "sco", key, "errors")
+        line = one(r"^[ \t]*" + direction + r"[ \t]+" +
+                   r"[ \t]+".join(f + r":(\d+)" for f in fields) + r"[ \t]*$", text, direction + " HCI counters")
+        for k, number in zip(fields, line.groups()):
+            values[direction.lower() + "_" + k] = int(number)
+    return values
+
+
+def pl330_threads(table, request):
+    # The kernel's debugfs table maps thread ID to peripheral request ID.
+    # It does not count completed descriptors or DMA bytes.
+    require(table.startswith("PL330 physical channels:"), "unknown PL330 thread table")
+    assigned = {}
+    for thread, channel in re.findall(r"(?m)^(\d+)[ \t]+(\d+)[ \t]*$", table):
+        thread, channel = int(thread), int(channel)
+        require(channel not in assigned and thread not in assigned.values(), "ambiguous PL330 mapping")
+        assigned[channel] = thread
+    require(set(request) <= assigned.keys(), "UART request without allocated PL330 thread")
+    return tuple(assigned[n] for n in request)
+
+
+def uart_sample(helper, key, sysfs=SYS, proc=Path("/proc")):
+    address, request = SERIAL[key]
+    serial = (proc / "tty/driver/serial").read_text()
+    data = helper["uart"](sysfs, address, serial)
+    require(data["controller"] and all(data[k] is not None for k in ("tx", "rx", *ERR)), "serial counters unavailable")
+    require(data["dma_tx"] and data["dma_rx"], "both PL330 DMA links required while UART in use")
+    port = sysfs / "bus/platform/devices" / (address + ".serial")
+    provider = sysfs / "bus/amba/devices/2abb0000.dma-controller/of_node"
+    phandle = (provider / "phandle").read_bytes()
+    names = (port / "of_node/dma-names").read_bytes().rstrip(b"\0").split(b"\0")
+    require(len(phandle) == 4 and names == [b"tx", b"rx"], "unexpected DMA binding")
+    require((port / "of_node/dmas").read_bytes() == b"".join(phandle + struct.pack(">I", n) for n in request),
+            "incorrect PL330 UART DMA request lines")
+    links = tuple((port / ("dma:" + name)).resolve(strict=True) for name in ("tx", "rx"))
+    require(links[0] != links[1], "same DMA link for TX and RX")
+    try:
+        table = (sysfs / "kernel/debug/2abb0000.dma-controller").read_text()
+    except OSError:
+        threads = None
+    else:
+        threads = pl330_threads(table, request)
+    identity = tuple(zip(links, threads or (None, None)))
+    return identity, {"dma_request_tx_rx": request, "pl330_thread_tx_rx": threads, **data}
+
+
+def bluetooth_sample(helper):
+    ctrl = hci_device()
+    # hciN:<handle> link devices are children of this controller, not other HCIs.
+    edges = [p for p in ctrl.iterdir() if re.fullmatch(ctrl.name + r":\d+", p.name) and p.is_dir()]
+    require(len(edges) == 1, "need one existing Bluetooth connection")
+    info = hci_stats(query([HCI, ctrl.name]), ctrl.name)
+    dma, uart = uart_sample(helper, "uart5")
+    identity = (ctrl.stat().st_ino, edges[0].stat().st_ino, dma)
+    return identity, {"hci": info, "uart5": uart}
+
+
+def progress(before, after, keys):
+    result = {}
+    for key in keys:
+        a, b = before[key], after[key]
+        if a is None and b is None:
+            result[key] = None
+            continue
+        require(a is not None and b is not None and 0 <= a <= b, key + " counter reset or disappeared")
+        result[key] = b - a
+    return result
+
+
+def increments(mode, before, after):
+    if mode in ("station", "ap"):
+        require(all(before[k] == after[k] for k in ("role", "channel", "frequency_MHz", "band_GHz")),
+                "Wi-Fi mode or channel changed")
+        return progress(before, after, ("connected_s", "rx_bytes", "tx_bytes", "rx_packets", "tx_packets",
+                        "rx_drop_misc", "tx_failed", "tx_retries", "interface_rx_bytes", "interface_tx_bytes",
+                        "interface_rx_errors", "interface_tx_errors", "interface_rx_dropped", "interface_tx_dropped"))
+    if mode == "bluetooth":
+        return {"hci": progress(before["hci"], after["hci"], before["hci"]),
+                "uart5": progress(before["uart5"], after["uart5"], ("tx", "rx", *ERR))}
+    return progress(before, after, ("tx", "rx", *ERR))
+
+
+def evaluate(mode, delta, issues):
+    if mode in ("station", "ap"):
+        for direction in ("rx", "tx"):
+            require(delta[direction + "_bytes"] >= 4096 and delta[direction + "_packets"] >= 4,
+                    "need bidirectional station traffic, not just association")
+            require(delta["interface_" + direction + "_bytes"] >= 4096, "insufficient interface data")
+        for key in ("rx_drop_misc", "tx_failed", "interface_rx_errors", "interface_tx_errors",
+                    "interface_rx_dropped", "interface_tx_dropped"):
+            if delta[key]:
+                issues.append(key + " increased")
+            elif delta[key] is None:
+                issues.append(key + " not reported")
+        return
+    serial = delta
+    minimum = 4096
+    if mode == "bluetooth":
+        hci, serial = delta["hci"], delta["uart5"]
+        minimum = 1
+        for direction in ("rx", "tx"):
+            require(hci[direction + "_acl"] > 0 and hci[direction + "_bytes"] > 0, "bidirectional HCI ACL required")
+            require(hci[direction + "_errors"] == 0, "HCI errors increased")
+    require(min(serial["tx"], serial["rx"]) >= minimum, "need bidirectional UART traffic")
+    require(not any(serial[key] for key in ERR), "UART error counter increased")
+
+
+def observe(sample, mode, duration, report):
+    key, first = sample()
+    start = time.monotonic()
+    report.update(before=first, samples=1)
+    previous = first
+    for index in range(1, duration + 1):
+        time.sleep(max(0, start + index - time.monotonic()))
+        current, row = sample()
+        report.update(after=row, samples=index + 1, seconds=round(time.monotonic() - start, 3))
+        require(key == current, "station, connection, interface or DMA links changed")
+        increments(mode, previous, row)
+        report["delta"] = increments(mode, first, row)
+        previous = row
+    evaluate(mode, report["delta"], report["issues"])
+
+
+def verify(args, report):
+    require(os.geteuid() == 0, "run as root")
+    ids = set(Path("/proc/device-tree/compatible").read_bytes().split(b"\0"))
+    require(b"rockchip,rk3576" in ids and ids & {b"friendlyarm,nanopi-r76s", b"friendlyelec,nanopi-r76s"},
+            "NanoPi R76S required")
+    mode = args.mode
+    require((args.band is not None) == (mode in ("station", "ap")), "--band required only for station and ap")
+    require(2 <= args.seconds <= 300, "use an observation window of 2 to 300 seconds")
+    helper = runpy.run_path(RADIO)
+    report["bindings"] = helper["status"]()
+    if mode in ("inventory", "sdio", "station", "ap"):
+        try:
+            host, _ = wifi_device()
+            kernel = query([JOURNAL, "-k", "-b", "--no-pager", "-o", "cat", "--grep",
+                            r"2a320000\.mmc:|\b" + host + r":"])
+            report["sdio_boot"] = boot_events(kernel, host)
+            events = report["sdio_boot"]
+            if events["enumerations"] != 1 or events["sdr104"] != 1:
+                report["issues"].append("expected one SDR104 enumeration")
+            if any(events[key] for key in ("cmd11_timeout", "command_timeout", "uhs_failure")):
+                report["issues"].append("SDIO boot errors")
+        except ValueError:
+            report["sdio_boot"] = None
+            if mode == "sdio":
+                raise
+            report["issues"].append("boot SDIO evidence unavailable")
+    if mode == "inventory":
+        report["status"] = "observed"
+        return
+    if mode == "sdio":
+        require_sdio(report["bindings"], report["sdio_boot"])
+        report["scope"] = "SDIO kernel enumeration and controller timing only"
+    elif mode in ("station", "ap"):
+        report["scope"] = "same authorized peer, active frequency and bidirectional counter growth only"
+        observe(lambda: wifi_sample(mode, args.band), mode, args.seconds, report)
+    else:
+        report["scope"] = ("HCI link and ACL counters, UART5" if mode == "bluetooth" else "UART6") + \
+                          " counters and DMA bindings only, not DMA completions"
+        sampler = (lambda: bluetooth_sample(helper)) if mode == "bluetooth" else (lambda: uart_sample(helper, "uart6"))
+        observe(sampler, mode, args.seconds, report)
+        uart = report["before"]["uart5"] if mode == "bluetooth" else report["before"]
+        if uart["pl330_thread_tx_rx"] is None:
+            report["issues"].append("PL330 hardware thread allocation table unavailable")
+    report["status"] = "review" if report["issues"] else "evidence-matched"
+
+
+def interrupted(signum, frame):
+    raise InterruptedError(f"stopped by signal {signum}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("inventory", "sdio", "station", "ap", "bluetooth", "uart6"))
+    parser.add_argument("--band", choices=("2.4", "5"), help="GHz, required for station and ap")
+    parser.add_argument("--seconds", type=int, default=15, help="2–300, traffic observation only")
+    parser.add_argument("--out", type=Path, required=True, help="new JSON report")
+    args = parser.parse_args()
+    report = {"schema": 1, "kernel": os.uname().release, "status": "failed", "mode": args.mode,
+              "utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"), "issues": []}
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, interrupted)
+    with args.out.open("x") as out:
+        try:
+            verify(args, report)
+        except ValueError as exc:
+            report["error"] = str(exc)
+        except (OSError, RuntimeError, KeyError, TypeError, KeyboardInterrupt) as exc:
+            report["error"] = type(exc).__name__ + " while reading local evidence"
+        finally:
+            json.dump(report, out, indent=2, allow_nan=False)
+            out.write("\n")
+    print(args.mode, report["status"], report.get("error", report.get("scope", "binding inventory only")))
+    return {"failed": 1, "review": 2, "observed": 0, "evidence-matched": 0}[report["status"]]
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except OSError as exc:
+        raise SystemExit(exc.strerror)

@@ -1,0 +1,45 @@
+#!/bin/bash
+set -euo pipefail
+cd /build/src
+[[ -d u-boot-2026.10 ]] || tar xzf /repo/work/downloads/u-boot-2026.10.tar.gz
+cd u-boot-2026.10
+/repo/scripts/uboot-once
+export ARCH=arm
+export SOURCE_DATE_EPOCH=1798070400
+export BL31=/repo/work/downloads/rkbin/rk3576_bl31_v1.25.elf
+export ROCKCHIP_TPL=/repo/work/downloads/rkbin/rk3576_ddr_lp4_2112MHz_lp5_2736MHz_v1.13.bin
+# No unattended network boot. SD recovery has priority over the eMMC.
+sed -i 's/^#define BOOT_TARGETS.*/#define BOOT_TARGETS "mmc1 mmc0 usb"/' include/configs/rockchip-common.h
+make nanopi-r76s-rk3576_defconfig
+scripts/config --set-val BOOTDELAY 2 -e BOOTSTD -e BOOTMETH_EXTLINUX -e CMD_BOOTI -e CMD_FAT -e CMD_EXT4 -e R76S_BOOT_ONCE
+make olddefconfig
+make -j"${JOBS:-4}"
+for sym in R76S_BOOT_ONCE FAT_WRITE EFI_PARTITION ROCKCHIP_RK3576 CMD_BOOTI BOOTMETH_EXTLINUX MMC_DW_ROCKCHIP MMC_SDHCI_ROCKCHIP CMD_FAT; do
+    grep "^CONFIG_$sym=y" .config
+done
+# Use the SD FlashBoost loader per Armbian, then insert the actual mainline SPL.
+p=/repo/work/downloads/rkbin
+sed -e "s|bin/rk35/|$p/|g" -e 's|^FlashBoot=.*|FlashBoot=./spl/u-boot-spl.bin|' \
+    -e 's|^IDB_PATH=.*|IDB_PATH=idbloader.img|' "$p/RK3576MINIALL.ini" > rk3576.ini
+install -m755 "$p/boot_merger" boot_merger
+if ! ./boot_merger rk3576.ini; then
+    qemu-x86_64 ./boot_merger rk3576.ini
+fi
+test -s idbloader.img && test -s u-boot.itb
+dumpimage -l u-boot.itb
+fdtget u-boot.dtb / model | grep -i 'R76S'
+fdtget spl/u-boot-spl.dtb /chosen u-boot,spl-boot-order
+strings u-boot.bin | grep 'boot_targets=mmc1 mmc0 usb' >/dev/null
+python3 - <<'PY'
+from pathlib import Path
+a=Path('idbloader.img').read_bytes()
+assert 0<len(a)<(16384-64)*512
+for f in ['spl/u-boot-spl.bin','/repo/work/downloads/rkbin/rk3576_boost_v1.03.bin','/repo/work/downloads/rkbin/rk3576_ddr_lp4_2112MHz_lp5_2736MHz_v1.13.bin']:
+    data=Path(f).read_bytes()
+    off=a.find(data)
+    assert off >= 0, f
+    print('loader', f, hex(off), len(data))
+assert 0 < Path('u-boot.itb').stat().st_size < 8*1024*1024
+PY
+mkdir -p /build/stage/loader
+cp idbloader.img u-boot.itb /build/stage/loader/

@@ -1,0 +1,15 @@
+#!/bin/bash
+# Host-side workflow. All filesystem image construction runs in an ARM64 container.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+mkdir -p work/logs dist
+if [[ ${1:-all} != check ]]; then scripts/fetch; fi
+if ! docker container inspect r76s-build >/dev/null 2>&1; then
+    scripts/builder init
+else
+    mount=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/repo"}}{{.Source}}{{end}}{{end}}' r76s-build)
+    [[ $mount == "$PWD" ]] || { echo 'Container belongs to a different checkout.' >&2; exit 1; }
+    if [[ $(docker inspect --format '{{.State.Running}}' r76s-build) != true ]]; then docker start r76s-build; fi
+fi
+scripts/builder env "JOBS=${JOBS:-8}" /repo/scripts/pipeline "$@" | tee "work/logs/build-$(date -u +%Y%m%dT%H%M%SZ).log"

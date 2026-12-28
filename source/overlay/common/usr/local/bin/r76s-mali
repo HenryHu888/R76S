@@ -1,0 +1,21 @@
+#!/bin/bash
+# Use only for the selected process. Keep Mesa (and desktop software) untouched.
+set -eu
+dir=/opt/r76s/mali
+if [[ $# == 0 || $1 == --help ]]; then
+    echo "r76s-mali <program> [arguments...]  |  r76s-mali --license"
+    echo "Requires the bsp profile. Run only if you agree to $dir/END_USER_LICENCE_AGREEMENT.txt."
+    exit 0
+fi
+if [[ $1 == --license ]]; then
+    exec cat "$dir/END_USER_LICENCE_AGREEMENT.txt"
+fi
+if [[ ! -c /dev/mali0 ]]; then
+    echo "No /dev/mali0. Use r76s-profile bsp and reboot to select the RK3576 Bifrost driver." >&2
+    exit 2
+fi
+export LD_LIBRARY_PATH="$dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export OCL_ICD_VENDORS="$dir/icd"
+export VK_DRIVER_FILES="$dir/mali.json" VK_ICD_FILENAMES="$dir/mali.json"
+export R76S_MALI=1
+exec "$@"

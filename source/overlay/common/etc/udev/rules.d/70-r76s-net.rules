@@ -1,0 +1,7 @@
+# Upstream uses DBI addresses. The BSP uses the APB windows.
+SUBSYSTEM!="net", GOTO="r76s_net_end"
+ACTION!="add", GOTO="r76s_net_end"
+ATTR{type}!="1", GOTO="r76s_net_end"
+KERNELS=="22000000.pcie|2a200000.pcie", NAME:="lan"
+KERNELS=="22400000.pcie|2a210000.pcie", NAME:="wan"
+LABEL="r76s_net_end"

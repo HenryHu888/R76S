@@ -1,0 +1,63 @@
+#!/bin/bash
+set -euo pipefail
+cd /build/rootfs
+flavor=${1:?debian or pve}
+[[ $flavor == debian || $flavor == pve ]]
+if [[ ! -d $flavor ]]; then
+    test -e base/.ready
+    cp -a --reflink=auto base "$flavor"
+fi
+host=r76s-$flavor
+echo "$host" > "$flavor/etc/hostname"
+if [[ $flavor == pve ]]; then
+    # An unrouted build-time address only. DHCP supplies the real address at boot.
+    printf '127.0.0.1 localhost\n192.0.2.76 %s.home.arpa %s\n::1 localhost ip6-localhost ip6-loopback\n' "$host" "$host" >pve/etc/hosts
+    key=/repo/work/downloads/proxmox-release-trixie.gpg
+    [[ $(gpg --show-keys --with-colons "$key" | awk -F: '$1=="fpr" {print $10;exit}') == 24B30F06ECC1836A4E5EFECBA7BCD1420BFE778E ]]
+    install -m644 "$key" pve/usr/share/keyrings/proxmox-archive-keyring.gpg
+    cp /repo/config/proxmox.sources pve/etc/apt/sources.list.d/proxmox.sources
+else
+    printf '127.0.0.1 localhost\n127.0.1.1 %s.home.arpa %s\n::1 localhost ip6-localhost ip6-loopback\n' "$host" "$host" >debian/etc/hosts
+fi
+/repo/scripts/in-root "$flavor" /bin/bash -se -- "$flavor" <<'ROOT'
+apt-get update -o APT::Update::Error-Mode=any
+apt-get -y full-upgrade
+apt-get -y --no-install-recommends --no-remove install linux-perf
+echo 'postfix postfix/main_mailer_type select Local only' | debconf-set-selections
+echo "postfix postfix/mailname string $(hostname).home.arpa" | debconf-set-selections
+echo 'open-iscsi open-iscsi/remove_even_with_active_sessions boolean false' | debconf-set-selections
+if [[ $1 == pve ]]; then
+    apt-cache policy proxmox-ve pve-manager qemu-server pve-qemu-kvm ceph-common zfsutils-linux
+    apt-get -y --no-install-recommends install \
+      proxmox-ve postfix open-iscsi chrony ifupdown2 pve-i18n pve-docs pve-edk2-firmware-aarch64 \
+      pve-firmware proxmox-backup-client proxmox-firewall zfsutils-linux zfs-zed \
+      libpve-network-perl pve-ha-manager pve-container lxc-pve lxcfs novnc-pve \
+      pve-xtermjs thin-provisioning-tools swtpm swtpm-tools numactl \
+      nfs-common cifs-utils smbclient libpve-storage-perl bmon \
+      bridge-utils ipset ebtables socat proxmox-archive-keyring
+    for f in /etc/apt/sources.list.d/*enterprise*; do
+        if [[ -e $f ]]; then mv "$f" "$f.disabled"; fi
+    done
+    if ! test -e /usr/share/keyrings/proxmox-archive-keyring.gpg; then
+        ls -l /usr/share/keyrings/proxmox*
+        exit 1
+    fi
+    dpkg-query -W proxmox-ve pve-manager pve-qemu-kvm qemu-server pve-cluster pve-container \
+      lxc-pve pve-edk2-firmware-aarch64 zfsutils-linux
+else
+    apt-get -y --no-install-recommends install \
+      ifupdown2 firmware-realtek firmware-brcm80211 firmware-misc-nonfree \
+      chrony tasksel debian-goodies bmon bash-completion \
+      qemu-system-arm qemu-efi-aarch64 qemu-utils libvirt-daemon-system \
+      libvirt-clients lxc lxcfs uidmap lxc-templates \
+      nfs-common cifs-utils ipset ebtables socat \
+      build-essential pkg-config git libdrm-dev python3-venv
+    systemctl disable libvirtd.service libvirtd.socket libvirtd-ro.socket libvirtd-admin.socket \
+      virtlogd.socket virtlockd.socket lxc.service 2>/dev/null || true
+    rm -f /etc/libvirt/qemu/networks/autostart/default.xml
+fi
+apt-get check
+dpkg --audit
+apt-get clean
+ROOT
+/repo/scripts/guest-features "$flavor"

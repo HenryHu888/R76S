@@ -1,0 +1,276 @@
+#!/usr/bin/python3 -IB
+"""One use NanoPi R76S installation media. No network or shell. Runs as PID 1."""
+import os, sys, time, signal, stat, hashlib, json, fcntl, subprocess as sp, runpy, threading, re, traceback
+from pathlib import Path as P
+
+os.environ.update(PATH="/usr/bin:/bin:/usr/sbin:/sbin", LC_ALL="C", HOME="/")
+sys.stdout.reconfigure(line_buffering=True)
+boot=P('/boot/firmware')
+block=P('/sys/class/block')
+history=['STARTED.TXT','SUCCESS.TXT','FAILED.TXT','INSTALL.LOG']
+def metadata(path,cfg):
+    check=cfg['require']
+    data=json.loads(path.read_text())
+    check(re.fullmatch(r'NanoPi-R76S-R13-RC7\.1-(PVE|Debian)-TF\.img\.xz',data['image']),
+          'Wrong R13-RC7.1 payload')
+    check(all(re.fullmatch(r'[0-9a-f]{64}',data[n]) for n in ('zipsha','rawsha')), 'Invalid release digests')
+    check(0 < data['compressed_bytes'] < data['raw_bytes'] <= cfg['MAX_SIZE'], 'Invalid image sizes')
+    return data
+def setup_tools():
+    slot=runpy.run_path('/opt/slot.py')
+    api=runpy.run_path('/opt/r76s-setup.py')
+    slot['template'](api)
+    text=P('/opt/config-slot').read_text('ascii')
+    if not re.fullmatch(r'[1-9][0-9]{0,8}\n',text):
+        raise ValueError('Invalid OS slot metadata')
+    return slot,api,slot['expected'](int(text))
+
+def k1_tools():
+    return runpy.run_path('/opt/k1.py')
+
+def inputs():
+    # Run under main's error handler on the card. A damaged SD must not
+    # terminate PID 1 before it can indicate failure.
+    cfg=runpy.run_path('/opt/r76s-emmc')
+    return cfg, metadata(P('/opt/release.json'),cfg), cfg['card_tools']()
+lednames=['red:power','green:lan','green:wan']
+phase='check'
+wait_visible=threading.Event()
+wait_failed=threading.Event()
+fat=False
+logging=False
+wrote=False
+finished=False
+def log(s):
+    s=f'[{int(time.monotonic()):4}s] {s}'
+    print(s, flush=True)
+    if logging:
+        try:
+            with (boot/'INSTALL.LOG').open('a') as f:
+                print(s,file=f)
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError as e:
+            print(e)
+
+def lamps():
+    leds=[P('/sys/class/leds')/n for n in lednames]
+    i=0
+    while True:
+        a=(i//5)%2
+        stage=phase
+        levels={'check':(a,0,0),'write':(1,a,0),'read':(1,0,a),'ok':(0,1,1),
+                'wait':((i//10)%2,a,1-a),'disarmed':(i%2,0,0),
+                'error':(i%2,a,1-a),'idle':(1,0,0)}[stage]
+        for p,v in zip(leds,levels):
+            try:
+                if i%25==0 or (stage=='wait' and not wait_visible.is_set()):
+                    (p/'trigger').write_text('none\n')
+                (p/'brightness').write_text(str(v)+'\n')
+                if stage=='wait' and bool(int((p/'brightness').read_text()))!=bool(v):
+                    wait_failed.set()
+            except (OSError,ValueError):
+                if stage=='wait':
+                    wait_failed.set()
+        if stage=='wait':
+            wait_visible.set()
+        i+=1
+        time.sleep(.1)
+
+def candidates():
+    return [x.resolve() for x in block.glob('mmcblk*') if re.fullmatch(r'mmcblk[0-9]+',x.name)
+            and (x/'device/type').is_file() and (x/'device/type').read_text().strip()=='MMC']
+
+def prior_success(rid,rawsha):
+    # The raw payload hash is shared by every copy of this release. A lone
+    # SUCCESS file does not identify the card or prove its marker was consumed.
+    started, success = boot/'STARTED.TXT', boot/'SUCCESS.TXT'
+    return (not any((boot/n).exists() for n in ('ARM-R13.TXT','ARMED.TXT','FAILED.TXT'))
+            and started.is_file() and success.is_file()
+            and started.read_text().strip() == rid+' '+rawsha
+            and success.read_text().strip() == rawsha)
+
+def record_failure(reason):
+    log('Stopped. '+reason)
+    if logging:
+        try:
+            with (boot/'FAILED.TXT').open('x') as failure:
+                failure.write(reason+'\n')
+                failure.flush()
+                os.fsync(failure.fileno())
+        except OSError: pass
+
+def main():
+    global phase, fat, logging, wrote, finished
+    if os.getpid()!=1 or os.geteuid()!=0: raise SystemExit('Installer must be PID 1')
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    for fs, path in [('proc','/proc'),('sysfs','/sys'),('tmpfs','/run')]:
+        sp.run(['mount','-t',fs,fs,path], check=True)
+    threading.Thread(target=lamps,daemon=True).start()
+    cfg,release,gpt=inputs()
+    check, mounted, inspect, transfer, verify = (cfg[n] for n in
+        ('require','mounted_disk','target_info','transfer','verify_output'))
+    pkg=P('/opt')/release['image']
+    size=release['raw_bytes']
+    xzsha=release['zipsha']
+    rawsha=release['rawsha']
+    log(pkg.name+' | checking boot SD. Keep power connected.')
+    dt=P('/proc/device-tree/compatible').read_bytes().split(b'\0')
+    check(b'friendlyarm,nanopi-r76s' in dt and b'rockchip,rk3576' in dt,'Wrong board')
+    src=mounted('/')
+    check((src/'device/type').read_text().strip()=='SD' and '2a310000.mmc' in src.parts,'Not the onboard microSD')
+    check(os.stat('/').st_dev==os.stat('/dev/'+src.name+'p2').st_rdev,'Not the SD root partition')
+    rid=P('/opt/root-id').read_text().strip()
+    check('root=PARTUUID='+rid in P('/proc/cmdline').read_text().split(),'Wrong boot configuration')
+    sp.run(['mount','-t','vfat','-o','rw,sync,nosuid,nodev,noexec,umask=077','/dev/'+src.name+'p1',str(boot)],check=True)
+    fat=True
+    check(mounted(str(boot))==src,'Wrong boot media')
+    if prior_success(rid,rawsha):
+        log('Previous installation verified. No write or readback this boot.')
+        return 'idle'
+    if any((boot/n).exists() for n in history):
+        log('Incomplete or inconsistent prior installation. No write this boot.')
+        return 'error'
+    fresh,armed,started=(boot/n for n in ('ARM-R13.TXT','ARMED.TXT','STARTED.TXT'))
+    physical=not armed.exists()
+    marker,other=(fresh,armed) if physical else (armed,fresh)
+    check(re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',rid) and
+          rid!='00000000-0000-0000-0000-000000000000','Invalid installer root UUID')
+    expected=(rid+' '+rawsha+'\n').encode('ascii')
+    def pristine():
+        return (marker.is_file() and not other.exists() and marker.stat().st_size==len(expected)
+                and marker.read_bytes()==expected and not any((boot/n).exists() for n in history))
+    check(pristine(),'Not a fresh matching installer')
+    slot,api,offset=setup_tools()
+    config_path=boot/'R76S.CFG'
+    config=slot['read_card'](config_path,api)
+    for i in range(30):
+        if len(candidates())>0 and all((P('/sys/class/leds')/n/'brightness').exists() for n in lednames): break
+        time.sleep(1)
+    check(len(candidates())==1,'Expected exactly one eMMC')
+    mmc=candidates()[0]
+    check('2a330000.mmc' in mmc.parts and mmc!=src,'Wrong eMMC controller')
+    check(all((P('/sys/class/leds')/n/'brightness').exists() for n in lednames),'Cannot signal status on board LEDs')
+    cid=(mmc/'device/cid').read_text().strip()
+    target='/dev/'+mmc.name
+    dev=inspect(target,size)
+    log('Target '+target+' '+(mmc/'device/name').read_text().strip()+', capacity '+str(int((mmc/'size').read_text())*512))
+    check(pkg.stat().st_size==release['compressed_bytes'],'Compressed size mismatch')
+    avail=int(re.search(r'MemAvailable:\s+(\d+)',P('/proc/meminfo').read_text())[1])*1024
+    check(avail>size+1024**3,'Insufficient RAM for full verification')
+    check(cid and candidates()==[mmc] and inspect(target,size)==dev,'Not a stable target')
+    if physical:
+        # A held key at startup is rejected. Only start accepting input after
+        # the physical prompt is visible, with a fresh, exclusive evdev open.
+        k1=k1_tools()
+        check(k1['ready'](),'K1 missing, busy or already held')
+        log('ERASE eMMC? Hold K1 for 5 seconds then release within 120 seconds. Do not press MASK.')
+        phase='wait'
+        try:
+            check(wait_visible.wait(2) and not wait_failed.is_set(),'K1 prompt not visible')
+            accepted=k1['wait_for_press'](hold_seconds=5.0,timeout=120.0)
+        finally:
+            phase='check'
+        if accepted is not True or wait_failed.is_set():
+            log('No valid K1 confirmation. Card remains DISARMED. No image written.')
+            return 'disarmed'
+    # Confirm again after the potentially long wait, before consuming either
+    # a fresh card's marker or the advanced, explicitly pre-armed marker.
+    check(pristine() and slot['read_card'](config_path,api)==config,'Installer card changed')
+    check(mounted('/')==mounted(str(boot))==src and candidates()==[mmc]
+          and (mmc/'device/cid').read_text().strip()==cid and inspect(target,size)==dev,'Media changed')
+    marker.rename(started)
+    os.sync()
+    def consumed():
+        return (not fresh.exists() and not armed.exists() and started.is_file()
+                and started.read_bytes()==expected)
+    check(consumed(),'Cannot confirm marker consumption')
+    sp.run(['mount','-o','remount,ro',str(boot)],check=True)
+    check(consumed(),'Card verification failed')
+    check(slot['read_card'](config_path,api)==config,'R76S.CFG changed after marker consumption')
+    sp.run(['mount','-o','remount,rw,sync,nosuid,nodev,noexec',str(boot)],check=True)
+    logging=True
+    log('Booted from R76S microSD '+src.name+' | one-use marker consumed | '+
+        ('K1 confirmed' if physical else 'advanced ARMED.TXT'))
+    raw=os.memfd_create('r76s-r13',os.MFD_ALLOW_SEALING)
+    with pkg.open('rb') as f:
+        log('Checking compressed SHA256 before unpacking to RAM')
+        check(hashlib.file_digest(f,'sha256').hexdigest()==xzsha,'Compressed checksum mismatch')
+        check(transfer(f,rawsha,raw)==size,'Raw size mismatch')
+    fcntl.fcntl(raw,fcntl.F_ADD_SEALS,fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW|fcntl.F_SEAL_WRITE|fcntl.F_SEAL_SEAL)
+    with os.fdopen(os.dup(raw),'rb',buffering=0) as image:
+        check(gpt['validate'](image,size)=='R76S_ROOT','Expected a complete OS image')
+    check(fcntl.fcntl(raw,fcntl.F_GET_SEALS)==15,'Unsealed source')
+    slot['verify_source'](raw,api,offset)
+    check(consumed() and slot['read_card'](config_path,api)==config,'Installer changed before write')
+    os.lseek(raw,0,0)
+    log('Full image verified in RAM. SHA256 '+rawsha)
+    check(inspect(target,size)==dev and candidates()==[mmc] and (mmc/'device/cid').read_text().strip()==cid,'eMMC changed')
+    fd=os.open(target,os.O_RDWR|os.O_NOFOLLOW|os.O_EXCL)
+    try:
+        st=os.fstat(fd)
+        check(stat.S_ISBLK(st.st_mode) and st.st_rdev==dev and (mmc/'device/cid').read_text().strip()==cid,'Device changed')
+        log('Writing full eMMC user area image. Do not power off.')
+        phase='write'
+        left=size
+        while left:
+            buf=memoryview(os.read(raw,min(left,4*1024**2)))
+            check(buf,'Sealed payload short read')
+            while buf:
+                n=os.write(fd,buf)
+                check(n>0,'Write failed')
+                wrote=True
+                left-=n
+                buf=buf[n:]
+        os.close(raw)
+        os.fsync(fd)
+        fcntl.ioctl(fd,0x1261,0) # BLKFLSBUF before reading back from eMMC
+        phase='read'
+        log('Reading back all '+str(size)+' bytes from eMMC')
+        verify(fd,size,rawsha)
+        log('Full raw readback succeeded. Relocating GPT to actual eMMC capacity.')
+        cfg['finalize_gpt'](fd,size,rawsha,gpt)
+        personalized=slot['apply'](fd,api,offset,config)
+        finished=True
+    finally:
+        os.close(fd)
+    if personalized:
+        log('First-boot configuration written and checked after both readbacks.')
+        if not slot['clear_card'](config_path,api,config):
+            log('WARNING: Could not clear setup data. Keep this SD card private.')
+    log('Validated eMMC original image SHA256 '+rawsha+' and adjusted GPT. Pending card commit.')
+    with (boot/'SUCCESS.TXT').open('x') as result:
+        result.write(rawsha+'\n')
+        result.flush()
+        os.fsync(result.fileno())
+    os.sync()
+    check(prior_success(rid,rawsha),'Cannot verify success marker')
+    return 'ok'
+
+if __name__!='__main__':
+    inputs()  # Keep build-installer's chroot import and metadata verification.
+    setup_tools()
+    k1_tools()
+else:
+    code='error'
+    try:
+        code=main()
+    except BaseException as e:
+        traceback.print_exc()
+        reason=('eMMC verified' if finished else 'eMMC write incomplete or unverified' if wrote else 'No image written')+' | '+str(e)
+        record_failure(reason)
+    finally:
+        os.sync()
+        if fat:
+            try: sp.run(['umount',str(boot)],check=True)
+            except (OSError, sp.CalledProcessError) as e:
+                record_failure('Cannot unmount installer card: '+str(e))
+                code='error'
+        logging=False
+        os.sync()
+        phase=code
+        print({'ok':'PASS. Power off, remove SD, boot eMMC.',
+               'disarmed':'DISARMED. Power off. No eMMC write this boot.',
+               'idle':'HISTORY. Power off. No eMMC check this boot.',
+               'error':'STOP. Power off and check card log.'}[code])
+        while True: time.sleep(1800)

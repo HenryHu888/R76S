@@ -1,0 +1,203 @@
+#!/usr/bin/python3
+"""R76S-specific tuning. Derive port queues and CPUs from the kernel on each boot."""
+from pathlib import Path
+import re
+import subprocess
+import runpy
+import time
+
+def read(path, default=""):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return default
+
+def write(path, value):
+    p = Path(path)
+    if not p.exists():
+        return False
+    try:
+        p.write_text(str(value) + "\n")
+        return True
+    except OSError as exc:
+        print(f"Skipped {path} ({exc.strerror})")
+        return False
+
+def verify_cpu_clock(policy, board, profile):
+    # CCF may report a successful change after a firmware refusal. The
+    # cpufreq-dt .get() method uses CLK_GET_RATE_NOCACHE on the SCMI source.
+    # Only lower the automatic boot ceiling after four identical mismatches.
+    # Recheck the active QoS limit on every sample. Never set a minimum.
+    plans = {"policy0": ("0 1 2 3", (2208000, 2016000, 1800000)),
+             "policy4": ("4 5 6 7", (2304000, 2208000, 2016000))}
+    if not board or profile not in ("turbo", "open") or policy.name not in plans:
+        return
+    members, steps = plans[policy.name]
+    if read(policy/"scaling_driver") != "cpufreq-dt" or read(policy/"related_cpus") != members:
+        return
+    options = read(policy/"scaling_available_frequencies").split()
+    if not all(str(v) in options for v in steps):
+        return
+    def still_at(target):
+        low = read(policy/"scaling_min_freq")
+        return (read(policy/"scaling_governor") == "performance"
+                and read(policy/"scaling_max_freq") == str(target)
+                and low.isdecimal() and 0 < int(low) <= steps[-1])
+    for i, target in enumerate(steps):
+        if not still_at(target):
+            return
+        last = None
+        for sample in range(4):
+            if sample:
+                time.sleep(0.05)
+            value = read(policy/"cpuinfo_cur_freq")
+            if not still_at(target) or not value.isdecimal() or int(value) < 100000:
+                return
+            if abs(int(value)-target) < 1000:
+                print(policy.name, "SCMI readback", value, "kHz")
+                return
+            if int(value) > target or (last is not None and value != last):
+                return
+            last = value
+        print(policy.name, "SCMI readback", last, "kHz below", target, "kHz")
+        if i+1 == len(steps) or not still_at(target):
+            print(policy.name, "check cooling and firmware before use")
+            return
+        if not write(policy/"scaling_max_freq", steps[i+1]):
+            return
+        print(policy.name, "retrying at", steps[i+1], "kHz for this boot")
+        time.sleep(0.05)
+
+def mod(name,*params):
+    return subprocess.run(["modprobe", "-q", name,*params], check=False).returncode == 0
+
+def cpumask(cpus):
+    return format(sum(1 << n for n in cpus), "x")
+
+def rx_plan(big, index, queues, shared_parent):
+    # One chained MSI per port. Give each port two CPUs for protocol work
+    # even when its hardware steers flows to several different RX rings.
+    if not queues or (queues > 1 and not shared_parent):
+        return "0", 0
+    group = big[index::2] or big
+    return cpumask(group), 8192 // queues
+
+def led(aliases, trigger, iface=None):
+    for label in aliases:
+        path = Path("/sys/class/leds") / label
+        if not path.exists():
+            continue
+        if write(path / "trigger", trigger) and iface:
+            for key, value in (("device_name", iface), ("interval", 50), ("link", 1), ("tx", 1), ("rx", 1)):
+                write(path / key, value)
+
+cpu = Path("/sys/devices/system/cpu")
+online = [int(p.name[3:]) for p in cpu.glob("cpu[0-9]*") if read(p/"online", "1") == "1"]
+online.sort()
+big = [n for n in online if "cortex-a72" in read(cpu/f"cpu{n}/of_node/compatible")]
+if len(big) < 2:
+    big = [n for n in online if n >= 4] or online
+selected = re.search(r"\br76s\.profile=(\w+)", read("/proc/cmdline"))
+profile = selected[1] if selected else "unknown"
+perf = profile != "stock"
+machine = set(read("/sys/firmware/devicetree/base/compatible").split("\0"))
+board = "rockchip,rk3576" in machine and bool(machine & {"friendlyarm,nanopi-r76s","friendlyelec,nanopi-r76s"})
+steer = False
+eligible=online
+if board and profile in ("stock","open","turbo","bsp"):
+    try:
+        pin=runpy.run_path("/usr/local/sbin/r76s-pin")
+        steer,eligible,big,targets=pin["policy"]()
+    except (ValueError,OSError) as exc:
+        print("Keeping native IRQ and queue settings:",exc)
+if board:
+    # The vendor MPP and multicore RGA drivers lack module aliases on some
+    # revisions. Load them explicitly only when their DT nodes were selected.
+    modules = ["bifrost_kbase" if profile == "bsp" else "panfrost", "rtw88_8822cs", "hci_uart"]
+    if profile in ("turbo", "open"):
+        modules += ["rk_vcodec", "rga3"]
+    if profile == "turbo":
+        modules += ["rknpu"]
+    for name in modules:
+        if not mod(name):
+            print(f"Module unavailable: {name}")
+    mod("governor_performance")
+    subprocess.run(["udevadm", "settle", "--timeout=10"], check=False)
+    if steer:
+        if not mod("r76s_msi",f"lan_cpu={targets['lan']}",f"wan_cpu={targets['wan']}",
+                   f"spare_mask=0x{cpumask(big[2:])}"):
+            print("PCIe parent steering not applied. Check RTL8125 binding and kernel log.")
+        try:
+            pin["summary"](Path("/"),apply=True)
+        except (ValueError,OSError) as exc:
+            print("Keeping any unconfigured IRQs on their default CPUs:",exc)
+for policy in (cpu/"cpufreq").glob("policy*"):
+    governors = read(policy/"scaling_available_governors").split()
+    gov = "performance" if perf else "schedutil"
+    if gov in governors:
+        write(policy/"scaling_governor", gov)
+    verify_cpu_clock(policy, board, profile)
+    print(policy.name, read(policy/"scaling_governor"), read(policy/"scaling_max_freq"), "kHz")
+
+# Keep voltage/frequency transitions with the kernel OPP and thermal drivers.
+# Never force a raw clock or minimum frequency behind thermal cooling limits.
+for dev in Path("/sys/class/devfreq").glob("*"):
+    if any(n in dev.name for n in ("gpu", "npu", "dmc")):
+        governor = "performance" if perf else "simple_ondemand"
+        if governor in read(dev/"available_governors").split():
+            write(dev/"governor", governor)
+        print(dev.name, read(dev/"governor"), read(dev/"cur_freq"), "Hz")
+
+for dev in Path("/sys/block").glob("mmcblk[0-9]"):
+    if not dev.name[6:].isdigit():
+        continue
+    queue = dev / "queue"
+    scheduler = read(queue/"scheduler").replace("[", "").replace("]", "").split()
+    cmdq = read(dev/"device/cmdq_en") == "1"
+    want = "none" if cmdq else "mq-deadline"
+    if want in scheduler:
+        write(queue/"scheduler", want)
+    write(queue/"read_ahead_kb", 256)
+    write(queue/"rq_affinity", 2)
+    print(dev.name, "cmdq", cmdq, read(queue/"scheduler"))
+
+if not Path("/sys/block/zram0").exists():
+    mod("zram")
+    subprocess.run(["udevadm", "settle", "--timeout=5"], check=False)
+z = Path("/sys/block/zram0")
+if z.exists() and read(z/"disksize") == "0" and Path("/dev/zram0").exists():
+    mem = int(re.search(r"MemTotal:\s+(\d+)", read("/proc/meminfo"))[1]) * 1024
+    size = min(4096 * 1024**2, mem // 4) // (2**20) * (2**20)
+    algs = read(z/"comp_algorithm").replace("[", "").replace("]", "").split()
+    for alg in ("lz4", "zstd", "lzo-rle"):
+        if alg in algs and write(z/"comp_algorithm", alg):
+            break
+    if write(z/"disksize", size):
+        if subprocess.run(["mkswap", "-q", "/dev/zram0"]).returncode == 0:
+            subprocess.run(["swapon", "-p", "100", "/dev/zram0"], check=False)
+
+mod("ledtrig_netdev")
+led(("sys_led", "red:power"), "heartbeat")
+for index, name in enumerate(("lan", "wan")):
+    net = Path("/sys/class/net") / name
+    if not net.exists() or not big:
+        continue
+    led((name + "_led", "green:" + name), "netdev", name)
+    if board and not steer:
+        continue
+    queues = sorted((net/"queues").glob("rx-*"))
+    tx = sorted((net/"queues").glob("tx-*"))
+    irqs = sorted(int(p.name) for p in (net/"device/msi_irqs").glob("*") if p.name.isdigit())
+    if steer:
+        params = Path("/sys/module/r76s_msi/parameters")
+        parent = read(params/(name+"_irq"), "0")
+        print(name, "MSI parent", parent, "target CPU", read(params/(name+"_cpu"), "n/a"))
+    # The controller's PCI MSI domain does not implement child affinity.
+    mask, flows = rx_plan(big, index, len(queues), steer)
+    for q in queues:
+        write(q/"rps_cpus", mask)
+        write(q/"rps_flow_cnt", flows)
+    if len(tx) > 1:
+        for n, q in enumerate(tx):
+            write(q/"xps_cpus", cpumask(eligible[n::len(tx)]))
+    print(name, len(queues), "RX", len(tx), "TX", len(irqs), "MSI vectors, RPS mask", mask)

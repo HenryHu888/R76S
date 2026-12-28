@@ -1,0 +1,28 @@
+#!/usr/bin/python3
+"""Correct the one malformed 1.92 GHz S-bin minimum on the R76S BSP only."""
+from pathlib import Path
+import re
+
+dt=Path("arch/arm64/boot/dts/rockchip")
+source=(dt/"rk3576.dtsi").read_text()
+pattern=r"opp-s-1920000000\s*\{[^{}]+?opp-microvolt\s*=\s*<925000 92500 950000>;"
+matches=re.findall(pattern,source)
+if len(matches)!=1 or "opp-supported-hw = <0x08 0xffff>;" not in matches[0]:
+    raise SystemExit("BSP OPP input changed. Re-evaluate the S-bin correction.")
+board=dt/"rk3576-nanopi-r76s.dts"
+fix="""
+/* RK3576S cluster 0. Keep the original voltage target and ceiling.
+ * The 92500 uV minimum in this BSP is missing its trailing zero.
+ */
+&cluster0_opp_table {
+	opp-s-1920000000 {
+		opp-microvolt = <925000 925000 950000>;
+	};
+};
+"""
+original=board.read_text()
+if fix not in original:
+    board.write_text(original.rstrip()+"\n"+fix)
+if board.read_text().count(fix)!=1:
+    raise SystemExit("Duplicate board override")
+print("R76S BSP cluster0 S-bin 1920 MHz normalized: 925000/925000/950000 uV")

@@ -1,0 +1,97 @@
+#!/usr/bin/python3
+"""Sample the RK3576 CCI-500 global events with Linux perf. Module loading is opt-in."""
+import argparse
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess as sp
+import sys
+
+DT=Path("/sys/firmware/devicetree/base")
+PMU=Path("/sys/bus/event_source/devices/CCI_500")
+EVENTS={"cci_wrq":11, "cci_snoop_access_filter_bank_0_1":0, "cci_snoop_stall_alloc_busy":9}
+
+def require(ok,message):
+    if not ok:
+        raise RuntimeError(message)
+
+def check_dt(base):
+    compat=(base/"compatible").read_bytes().split(b"\0")
+    require(set(compat)&{b"friendlyarm,nanopi-r76s",b"friendlyelec,nanopi-r76s"} and b"rockchip,rk3576" in compat,
+            "R76S device tree required")
+    nodes=[x/"cci@27500000/pmu@10000" for x in (base,base/"soc")
+           if (x/"cci@27500000/pmu@10000").is_dir()]
+    require(len(nodes)==1,"Expected one RK3576 CCI PMU")
+    node=nodes[0]
+    require(b"arm,cci-500-pmu,r0" in (node/"compatible").read_bytes().split(b"\0"),"Unknown CCI binding")
+    require((node/"reg").read_bytes()==struct.pack(">II",0x10000,0x80000),"Unexpected CCI register window")
+    expected=b"".join(struct.pack(">III",0,i,4) for i in range(239,247))
+    require((node/"interrupts").read_bytes()==expected,
+            "CCI interrupt table mismatch. Use the matching boot files and kernel.")
+    return node
+
+def event_cpu(device):
+    cpu=(device/"cpumask").read_text().strip()
+    require(re.fullmatch("[0-7]",cpu),"Unexpected CCI managing CPU")
+    for field,fmt in (("event","config:0-4"),("source","config:5-8")):
+        require((device/"format"/field).read_text().strip()==fmt,"Incompatible CCI event format")
+    for event,code in EVENTS.items():
+        expected=f"event=0x{code:x},source=0xf"
+        require((device/"events"/event).read_text().strip()==expected,f"Unexpected CCI event {event}")
+    return cpu
+
+def command(cpu,seconds):
+    return ["/usr/bin/perf","stat","-a","-C",cpu,"--no-big-num","-x","|",
+            "-e",",".join("CCI_500/"+event+"/" for event in EVENTS),"--","/bin/sleep",str(seconds)]
+
+def counters(output):
+    result={}
+    for line in output.splitlines():
+        fields=line.split("|")
+        if len(fields)<3:
+            continue
+        for event in EVENTS:
+            if "/"+event+"/" in fields[2]:
+                text=fields[0].strip()
+                require(text.isdecimal(),f"{event} was not counted ({text})")
+                require(event not in result,"Duplicate CCI result")
+                result[event]=int(text)
+    require(result.keys()==EVENTS.keys(),"Incomplete perf results")
+    return result
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--load",action="store_true",help="load arm_cci_pmu for this boot if needed")
+    p.add_argument("--seconds",type=int,metavar="N",help="sample global events for 1..300 seconds")
+    args=p.parse_args()
+    if args.seconds is not None and not 1<=args.seconds<=300:
+        p.error("--seconds must be in 1..300")
+    node=check_dt(DT)
+    print("R76S CCI-500 PMU",node,"SPI 239..246")
+    if args.load and not PMU.is_dir():
+        require(os.geteuid()==0,"Loading the optional driver requires root")
+        sp.run(["/usr/sbin/modprobe","arm_cci_pmu"],check=True,timeout=15)
+    if not PMU.is_dir():
+        require(not args.load and args.seconds is None,
+                "CCI_500 unavailable. Check the kernel log and firmware before using --load.")
+        print("Counter module inactive. Explicitly opt in with r76s-cci --load.")
+        return
+    cpu=event_cpu(PMU)
+    print("CCI_500 registered on CPU",cpu)
+    if args.seconds is not None:
+        env=dict(os.environ,LC_ALL="C",DEBUGINFOD_URLS="",PERF_CONFIG="/dev/null")
+        sample=sp.run(command(cpu,args.seconds),capture_output=True,text=True,timeout=args.seconds+25,env=env)
+        require(sample.returncode==0,sample.stderr.strip() or "perf failed")
+        counts=counters(sample.stderr)
+        for event,n in counts.items():
+            print(f"{event} {n} events in {args.seconds} s")
+        if not any(counts.values()):
+            print("All counters are zero. Repeat under load before drawing conclusions.")
+
+if __name__=="__main__":
+    try:
+        main()
+    except (RuntimeError,OSError,sp.SubprocessError) as e:
+        print("r76s-cci:",e,file=sys.stderr)
+        sys.exit(1)

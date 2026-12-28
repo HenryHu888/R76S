@@ -1,0 +1,36 @@
+#!/bin/bash
+# Runs only inside the disposable build root created by scripts/onnx-build.
+set -euo pipefail
+cd /var/tmp/r76s-ort
+version=1.21.0+dfsg-1+0r76s1
+[[ $(dpkg --print-architecture) == arm64 ]]
+awk '{print $1"  "$2}' sources.lock | sha256sum -c --strict
+dpkg-source --no-check -x onnxruntime_1.21.0+dfsg-1.dsc src
+cd src
+[[ $(dpkg-parsechangelog -S Version) == 1.21.0+dfsg-1 ]]
+cp ../armv8-dispatch.patch debian/patches/r76s-armv8-dispatch.patch
+echo r76s-armv8-dispatch.patch >>debian/patches/series
+cp ../system-schemas.patch debian/patches/r76s-system-schemas.patch
+echo r76s-system-schemas.patch >>debian/patches/series
+{ cat ../changelog; echo; cat debian/changelog; } >debian/newlog
+mv debian/newlog debian/changelog
+[[ $(dpkg-parsechangelog -S Version) == "$version" ]]
+dpkg --compare-versions "$version" gt 1.21.0+dfsg-1
+dpkg --compare-versions "$version" lt 1.21.0+dfsg-1+deb13u1
+dpkg-source --before-build .
+grep -Fq 'Keep vector construction behind the runtime FP16 dispatch.' onnxruntime/core/mlas/lib/softmax_kernel_neon_fp16.cpp
+grep -Fq 'if (ONNX_NAMESPACE::IsOnnxStaticRegistrationDisabled())' onnxruntime/core/session/environment.cc
+dpkg-checkbuilddeps
+# Use baseline code generation outside runtime-dispatched kernels. Limit
+# debug info to control peak disk and RAM usage on a parallel ARM builder.
+export DEB_BUILD_OPTIONS=parallel=3
+export DEB_CFLAGS_MAINT_APPEND='-march=armv8-a -mtune=cortex-a72.cortex-a53 -g1'
+export DEB_CXXFLAGS_MAINT_APPEND="$DEB_CFLAGS_MAINT_APPEND"
+dpkg-buildpackage -B -us -uc -j3 --no-sign
+cd ..
+for p in libonnxruntime1.21 libonnxruntime-dev python3-onnxruntime; do
+    deb=${p}_${version}_arm64.deb
+    [[ $(dpkg-deb -f "$deb" Package) == "$p" ]]
+    [[ $(dpkg-deb -f "$deb" Version) == "$version" ]]
+    sha256sum "$deb"
+done

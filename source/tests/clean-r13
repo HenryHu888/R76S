@@ -1,0 +1,524 @@
+#!/usr/bin/python3 -IB
+"""Read-only R13 image hygiene audit.
+
+Never mount the image or run its binaries. Never print filenames, package
+configuration, credentials, private identifiers, hashes of secrets or raw errors.
+The input is a trusted local builder artifact. libext2fs opens it without RW.
+"""
+import argparse
+from collections import Counter
+import ctypes as c
+import gzip
+import hashlib
+import json
+import lzma
+import os
+from pathlib import Path
+import re
+import runpy
+import stat
+import struct
+import subprocess as sp
+import sys
+import tarfile
+import threading
+
+M = 1 << 20
+STAGE = 'arguments'
+
+
+def require(value):
+    if not value:
+        raise ValueError('invalid input')
+
+
+def program(*args, data=None):
+    return sp.run(args, input=data, stdin=sp.DEVNULL if data is None else None,
+                  stdout=sp.PIPE, stderr=sp.PIPE, check=True, timeout=180).stdout
+
+
+class Ext4:
+    """The e2fsprogs read-only API, using the partition offset in the raw file."""
+    def __init__(self, path, offset):
+        so = c.CDLL('libext2fs.so.2')
+        v, u, p, i, s = c.c_void_p, c.c_uint, c.POINTER, c.c_int, c.c_char_p
+
+        def fn(name, *args):
+            f = getattr(so, 'ext2fs_' + name)
+            f.restype, f.argtypes = c.c_long, args
+            return f
+
+        self.callback = c.CFUNCTYPE(i, u, i, v, i, i, v, v)
+        self.ls = fn('dir_iterate2', v, u, i, v, self.callback, v)
+        self.inode = fn('read_inode_full', v, u, v, i)
+        self.fopen = fn('file_open', v, u, i, p(v))
+        self.fread = fn('file_read', v, v, u, p(u))
+        self.fclose = fn('file_close', v)
+        self.close = fn('close', v)
+        self.fs = v()
+        start = fn('open2', s, s, i, i, u, v, p(v))
+        require(not start(os.fsencode(path), b'offset=%d' % offset, 0, 0, 0,
+                          v.in_dll(so, 'unix_io_manager'), c.byref(self.fs)))
+        self.directories = set()
+
+    def finish(self):
+        require(not self.close(self.fs))
+
+    def contents(self, number, size):
+        require(0 <= size <= 512*M)
+        f = c.c_void_p()
+        require(not self.fopen(self.fs, number, 0, c.byref(f)))
+        try:
+            data = c.create_string_buffer(size)
+            got = c.c_uint()
+            require(not self.fread(f, data, size, c.byref(got)) and got.value == size)
+            return data.raw
+        finally:
+            require(not self.fclose(f))
+
+    def walk(self, prefix='', number=2):
+        require(number not in self.directories and prefix.count('/') < 100)
+        self.directories.add(number)
+        entries = []
+        failed = []
+
+        @self.callback
+        def add(_dir, _entry, ptr, _off, _blocksize, _buf, _private):
+            try:
+                ino = c.c_uint.from_address(ptr).value
+                name = c.string_at(ptr+8, c.c_ubyte.from_address(ptr+6).value)
+                if ino and name not in (b'.', b'..'):
+                    require(name and b'/' not in name and b'\0' not in name)
+                    entries.append((ino, os.fsdecode(name)))
+                return 0
+            except BaseException:
+                failed.append(True)
+                return 2  # DIRENT_ABORT
+
+        require(not self.ls(self.fs, number, 0, None, add, None) and not failed)
+        inode = c.create_string_buffer(256)
+        for n, leaf in entries:
+            require(not self.inode(self.fs, n, inode, len(inode)))
+            mode, _, size = struct.unpack_from('<HHI', inode)
+            if stat.S_ISREG(mode):
+                size += struct.unpack_from('<I', inode, 108)[0] << 32
+            name = prefix + leaf
+            if stat.S_ISLNK(mode) and size < 60:
+                target = inode.raw[40:40+size]
+                read = lambda t=target: t
+            else:
+                read = lambda node=n, length=size: self.contents(node, length)
+            yield name, mode, size, read
+            if stat.S_ISDIR(mode):
+                yield from self.walk(name+'/', n)
+
+
+def embedded_tar(data, checker):
+    """Stream the embedded LXC template, with no file extraction."""
+    with sp.Popen(['zstd', '-dc'], stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.DEVNULL) as proc:
+        errors = []
+
+        def feed():
+            try:
+                with proc.stdin:
+                    proc.stdin.write(data)
+            except OSError:
+                errors.append(True)
+
+        sender = threading.Thread(target=feed, daemon=True)
+        sender.start()
+        try:
+            with tarfile.open(fileobj=proc.stdout, mode='r|', bufsize=256*1024) as tf:
+                for m in tf:
+                    name = m.name.removeprefix('./').rstrip('/')
+                    if not name or name == '.':
+                        continue
+                    if m.isfile():
+                        kind = stat.S_IFREG
+                        payload = tf.extractfile(m).read()
+                        read = lambda payload=payload: payload
+                        size = m.size
+                    else:
+                        kind = stat.S_IFDIR if m.isdir() else stat.S_IFLNK if m.issym() else stat.S_IFCHR
+                        link = os.fsencode(m.linkname)
+                        size = len(link)
+                        read = lambda t=link: t
+                    if m.islnk():
+                        checker.hardlink(name, m.linkname)
+                        continue
+                    checker.visit(name, kind | m.mode, size, read)
+            while proc.stdout.read(M):
+                pass
+        finally:
+            proc.stdout.close()
+            sender.join(10)
+        require(not sender.is_alive() and not errors and proc.wait(timeout=15) == 0)
+
+
+def initrd(data, checker, depth=0):
+    """Inspect Linux newc archives, including a compressed tail after early files."""
+    off = 0
+    require(depth <= 2)
+    while off < len(data):
+        while off < len(data) and data[off] == 0:
+            off += 1
+        if off == len(data):
+            break
+        if data[off:off+6] not in (b'070701', b'070702'):
+            if data.startswith(b'\x28\xb5\x2f\xfd', off):
+                expanded = program('zstd', '-dc', data=data[off:])
+            elif data.startswith(b'\x1f\x8b', off):
+                expanded = gzip.decompress(data[off:])
+            elif data.startswith(b'\xfd7zXZ\0', off):
+                expanded = lzma.decompress(data[off:])
+            else:
+                raise ValueError('unsupported initrd compression')
+            initrd(expanded, checker, depth + 1)
+            return
+        mode = int(data[off+14:off+22], 16)
+        size = int(data[off+54:off+62], 16)
+        length = int(data[off+94:off+102], 16)
+        require(0 < length < 4096 and data[off+109+length] == 0)
+        name = os.fsdecode(data[off+110:off+109+length]).removeprefix('./')
+        off = (off+110+length+3) & ~3
+        require(off + size <= len(data))
+        if name not in ('TRAILER!!!', '.', ''):
+            checker.visit(name, mode, size, lambda start=off, n=size: data[start:start+n])
+        off = (off+size+3) & ~3
+
+
+ACCOUNT_OLD = {'etc/'+n+'-' for n in ('passwd','group','shadow','gshadow')}
+IDENTITY = {
+    'etc/hostid','etc/machine-info','etc/krb5.keytab','etc/zfs/zpool.cache',
+    'var/lib/systemd/random-seed','var/lib/urandom/random-seed','var/lib/random-seed',
+    'var/lib/systemd/timesync/clock','var/lib/chrony/drift','var/lib/chrony/rtc',
+    'var/lib/chrony/chrony.drift','etc/network/interfaces.new','etc/udev/rules.d/70-persistent-net.rules',
+    'etc/apt/auth.conf','etc/adjtime','root/.rnd','var/lib/dpkg/status.tmp',
+}
+PRIVATE = (
+    'etc/ssh/ssh_host_', 'etc/ssl/private/','etc/cups/ssl/','etc/NetworkManager/system-connections/',
+    'etc/ssh/authorized_keys','etc/wireguard/','etc/credstore/','etc/credstore.encrypted/',
+    'etc/apt/auth.conf.d/','etc/pve/','etc/ceph/ceph.client.','etc/corosync/authkey',
+    'var/lib/pve-cluster/','var/lib/bluetooth/','var/lib/NetworkManager/','var/lib/dhcp/',
+    'var/lib/r76s/','var/lib/systemd/rfkill/','var/lib/systemd/pstore/','var/lib/systemd/coredump/',
+    'var/lib/systemd/backlight/','var/lib/sudo/','var/lib/connman/','var/lib/cloud/','var/lib/iwd/',
+    'var/lib/vz/images/','var/lib/vz/dump/','var/lib/vz/private/','var/lib/vz/template/iso/',
+)
+ABSOLUTE = (b'/build/', b'/repo/', b'/output/', b'/Users/', b'/host_mnt/', b'/private/var/folders/', b'/workspace/')
+PATH_REF = re.compile(rb'(?<![A-Za-z0-9_./])/(?:build|repo|output|Users|host_mnt|private/var/folders|workspace)(?:/|\b)')
+PEM = re.compile(rb'(?m)^-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----\r?\n(?:[A-Za-z0-9+/=]{20,80}\r?\n){2,}')
+PROXY = re.compile(rb'(?i)\b(?:https?|socks|all)_proxy\s*=|Acquire::(?:http|https)::Proxy')
+ADDRESS = re.compile(rb'(?<![\d.])(?:10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)\d{1,3}\.')
+WIRELESS = re.compile(rb'(?im)^\s*(?:ssid|psk|wpa_passphrase|wpa_psk|sae_password|private_key_passwd|password|wep_key\d)\s*=\s*\S')
+BUILD_STATE = ('tmp/', 'var/tmp/', 'var/backups/', 'mnt/', 'media/', 'boot/firmware/',
+               'var/lib/apt/lists/', 'var/cache/r76s/', 'debootstrap/', 'proc/', 'sys/')
+CONFIG = ('etc/', 'usr/local/', 'root/', 'home/', 'usr/lib/systemd/system/',
+          'usr/lib/systemd/user/', 'var/cache/debconf/', 'var/lib/ucf/', 'opt/',
+          'usr/share/r76s/', 'usr/libexec/r76s/')
+SYSTEM = 'root'
+TEMPLATE = 'template'
+INITRD = 'initrd'
+
+
+class Audit:
+    def __init__(self, edition, scope):
+        self.edition, self.scope = edition, scope
+        self.bad = Counter()
+        self.count = 0
+        self.required = set()
+        self.units = set()
+        self.template = self.expected_template = None
+        self.template_count = self.initrd_count = 0
+        self.keys = {}
+        self.vendor = {}
+        self.nested = []
+
+    def check(self, condition, key):
+        if not condition:
+            self.bad[key] += 1
+
+    def hardlink(self, name, other):
+        require(not other.startswith('/') and '..' not in other.split('/'))
+        self.visit(name, stat.S_IFREG | 0o644, 0, lambda: b'')
+
+    def visit(self, name, mode, size, read):
+        global STAGE
+        require(not name.startswith('/') and '..' not in name.split('/'))
+        self.count += 1
+        check = self.check
+        directory, regular, link = stat.S_ISDIR(mode), stat.S_ISREG(mode), stat.S_ISLNK(mode)
+        leaf = name.rsplit('/',1)[-1]
+        if leaf in ('.DS_Store','Thumbs.db','.git','.svn','.hg','.dockerenv','.ready',
+                    '.bash_history','.python_history','.wget-hsts','.lesshst','.viminfo',
+                    '.zsh_history','.ash_history','.mysql_history','.psql_history','.Xauthority',
+                    '.netrc','.npmrc','.pypirc','.git-credentials','.fixture','.test-workspace') or leaf.startswith('._'):
+            self.bad['build-or-user-artifact'] += 1
+        if name.startswith(('usr/local/', 'usr/share/r76s/','etc/r76s/')) and (
+                leaf.endswith(('.bak','.tmp','.old','.orig','.swp','.rej','.log','~'))
+                or leaf in ('.venv','__pycache__','.pytest_cache')):
+            self.bad['project-build-residue'] += 1
+        if name == 'root/.cache' or name.startswith('root/.cache/'):
+            self.bad['root-cache'] += 1
+        if name in ACCOUNT_OLD:
+            self.bad['account-backup'] += 1
+        if name in IDENTITY:
+            self.bad['persisted-state'] += 1
+        if name in ('etc/machine-id', 'etc/resolv.conf'):
+            check(regular and not size, 'identity-or-resolver')
+            self.required.add(name)
+        if name == 'var/lib/dbus/machine-id':
+            check(link and read() == b'/etc/machine-id', 'dbus-machine-link')
+            self.required.add(name)
+        if directory:
+            return
+        if name.startswith(PRIVATE):
+            self.bad['machine-or-service-identity'] += 1
+        if name.startswith(BUILD_STATE) or name.startswith('run/') and name not in ('run/shm', 'run/adduser'):
+            self.bad['transient-file'] += 1
+        if name == 'run/adduser':
+            check(regular and size == 0 and self.scope == TEMPLATE, 'transient-file')
+        if name == 'run/shm':
+            check(link and read() == b'/dev/shm', 'transient-file')
+        if name.startswith('var/log/'):
+            check(link or regular and size == 0, 'nonempty-log')
+        if name.startswith('var/cache/apt/') and size and not link:
+            self.bad['apt-cache'] += 1
+        if name.startswith('root/') and name not in ('root/.profile','root/.bashrc','root/.forward') and not name.startswith('root/.cache/'):
+            self.bad['root-home'] += 1
+        if name.startswith('home/'):
+            self.bad['populated-home'] += 1
+        if name == 'root/.forward':
+            check(self.edition == 'pve' and self.scope == SYSTEM and regular and size < 128
+                  and re.fullmatch(rb'["| /a-z-]*proxmox-mail-forward["\s]*', read()), 'mail-forward')
+        if name.startswith('dev/') and self.scope == SYSTEM:
+            check(leaf in {'console','fd','full','null','ptmx','random','stderr','stdin','stdout','tty','urandom','zero'}
+                  and (link or stat.S_ISCHR(mode)), 'unexpected-device')
+        if name.startswith('etc/systemd/system/') and '.wants/' in name and link:
+            self.units.add(leaf)
+        if leaf in ('authorized_keys','authorized_keys2','known_hosts','id_ed25519','id_rsa','id_ecdsa'):
+            if self.edition == 'pve' and self.scope == SYSTEM and name.startswith('usr/share/') and leaf == 'authorized_keys' and regular:
+                self.keys[name] = hashlib.md5(read()).hexdigest()
+            else:
+                self.bad['ssh-state'] += 1
+        if link:
+            check(not read().startswith(ABSOLUTE), 'host-link-target')
+            return
+        if not regular:
+            check(name.startswith('dev/'), 'unexpected-special-file')
+            return
+        if name in ('etc/passwd','etc/shadow'):
+            self.required.add(name)
+            accounts = [x.split(b':') for x in read().splitlines()]
+            root = [row for row in accounts if row[0] == b'root']
+            check(len(root) == 1, 'root-account-count')
+            if name == 'etc/shadow':
+                check(not (mode & 0o037), 'account-file-permissions')
+                for row in accounts:
+                    if row[0] == b'root' and self.scope == SYSTEM:
+                        check(row[1].startswith(b'$'), 'missing-provisioned-login')
+                    else:
+                        check(row[1].startswith((b'!', b'*')), 'unexpected-enabled-login')
+            else:
+                check(all(row[1] == b'x' for row in accounts), 'passwd-field')
+                check([row[0] for row in accounts if row[2] == b'0'] == [b'root'], 'uid-zero')
+        if self.scope == SYSTEM:
+            if name == 'etc/systemd/system/r76s-keys.service':
+                self.required.add(name)
+                check(b'ExecStart=/usr/bin/ssh-keygen -A' in read().splitlines(), 'ssh-key-generation')
+            if name == 'etc/systemd/system/r76s-hostid.service':
+                self.required.add(name)
+                unit = read().splitlines()
+                check(b'ExecStart=/usr/local/libexec/r76s/hostid' in unit
+                      and b'ConditionFileNotEmpty=!/etc/hostid' in unit, 'hostid-generation')
+            if name == 'usr/local/libexec/r76s/hostid':
+                self.required.add(name)
+                check(size and mode & 0o111, 'hostid-helper')
+            if name in ('etc/hostname','etc/r76s/edition','etc/r76s/image-revision'):
+                expected = {'etc/hostname':'r76s-'+self.edition,'etc/r76s/edition':self.edition,
+                            'etc/r76s/image-revision':'13'}
+                check(read().strip() == expected[name].encode(), 'edition-or-hostname')
+                self.required.add(name)
+            if name == 'etc/iscsi/initiatorname.iscsi':
+                check(read().strip() == b'GenerateName=yes', 'iscsi-identity')
+            if name.startswith('var/lib/dpkg/info/proxmox-enterprise-support-keyring') and name.endswith('.md5sums'):
+                for row in read().splitlines():
+                    bits = row.split(b'  ',1)
+                    if len(bits)==2 and bits[1].endswith(b'/authorized_keys'):
+                        self.vendor[os.fsdecode(bits[1])] = bits[0].decode()
+            if name.startswith('boot/initrd.img-'):
+                self.initrd_count += 1
+                STAGE = 'initrd'
+                child = Audit(self.edition, INITRD)
+                initrd(read(), child)
+                self.nested.extend(child.finish())
+                STAGE = 'ext4'
+            if name == 'etc/r76s/template':
+                self.expected_template = os.fsdecode(read().strip())
+            if name.startswith('var/lib/vz/template/cache/'):
+                self.template_count += 1
+                self.template = leaf
+                check(leaf.endswith('-3_arm64.tar.zst'), 'template-version')
+                STAGE = 'embedded-template'
+                child = Audit(self.edition, TEMPLATE)
+                embedded_tar(read(), child)
+                self.nested.extend(child.finish())
+                STAGE = 'ext4'
+        if name.startswith(CONFIG) and 0 < size <= 16*M:
+            content = read()
+            check(not PEM.search(content), 'private-key-material')
+            if b'\0' not in content[:1024]:
+                check(not PATH_REF.search(content), 'builder-path')
+                if name.startswith(('etc/apt/', 'etc/environment', 'etc/profile', 'etc/default/',
+                                    'etc/wgetrc', 'etc/network/', 'etc/hosts', 'etc/ssh/', 'etc/wpa_supplicant/',
+                                    'etc/hostapd/', 'root/.profile','root/.bashrc')):
+                    lines = b'\n'.join(line.partition(b'#')[0] for line in content.splitlines())
+                    check(not PROXY.search(lines), 'proxy-configuration')
+                    check(not re.search(rb'(?i)https?://[^/\s<>]+:[^/\s<>]+@', lines), 'url-credentials')
+                    if name in ('etc/hosts','etc/network/interfaces') or name.startswith('etc/network/interfaces.d/'):
+                        check(not ADDRESS.search(lines), 'preconfigured-local-address')
+                    if name.startswith(('etc/wpa_supplicant/','etc/hostapd/')) and leaf.endswith('.conf'):
+                        check(not WIRELESS.search(lines), 'wireless-profile')
+                    if name.startswith('etc/ssh/'):
+                        check(not re.search(rb'(?im)^\s*(?:AuthorizedKeysFile|AuthorizedKeysCommand|TrustedUserCAKeys)\s+.*(?:/usr/share/|proxmox)',lines),
+                              'active-support-login')
+
+    def finish(self):
+        check = self.check
+        if self.scope != INITRD:
+            needed = {'etc/passwd','etc/shadow','etc/machine-id','etc/resolv.conf','var/lib/dbus/machine-id'}
+            check(needed <= self.required, 'required-account-or-identity-files')
+        if self.scope == SYSTEM:
+            check({'etc/hostname','etc/r76s/edition','etc/r76s/image-revision'} <= self.required, 'required-metadata')
+            check({'etc/systemd/system/r76s-keys.service','etc/systemd/system/r76s-hostid.service',
+                   'usr/local/libexec/r76s/hostid'} <= self.required, 'first-boot-programs')
+            needed = {'r76s-keys.service','r76s-hostid.service','r76s-grow.service','ssh.service'}
+            if self.edition == 'pve':
+                needed.add('r76s-pve-init.service')
+            check(needed <= self.units, 'first-boot-units')
+            check(self.vendor == self.keys, 'untracked-support-login-file')
+            expected = int(self.edition == 'pve')
+            check(self.template_count == expected and self.template == self.expected_template, 'template-selection')
+            check(self.initrd_count == expected, 'initrd-count')
+        check(self.count > 100, 'truncated-filesystem')
+        return [{'edition':self.edition, 'scope':self.scope, 'entries':self.count,
+                 'findings':dict(sorted(self.bad.items()))}, *self.nested]
+
+
+def audit_image(base, edition):
+    global STAGE
+    image = base / 'images' / (edition+'.img')
+    original = image.lstat()
+    require(stat.S_ISREG(original.st_mode))
+    STAGE = 'partition-layout'
+    card = runpy.run_path('/repo/scripts/r76s-tf')
+    with image.open('rb') as raw:
+        require(card['validate'](raw,original.st_size) == 'R76S_ROOT')
+    STAGE = 'fat'
+    disk = str(image)+'@@16777216'
+    files = [p.removeprefix('::/') for p in program('mdir','-a','-b','-s','-i',disk,'::/').decode().splitlines()]
+    expected = {'R76S13.ID','README.txt','bsp/','extlinux/','lts/','extlinux/extlinux.conf'}
+    for flavour in ('bsp','lts'):
+        expected.update({flavour+'/Image',flavour+'/version.txt'})
+        for variant in (('', '-open', '-stock') if flavour == 'lts' else ('',)):
+            for header in ('','-header-gpio','-header-i2c4','-header-spi3','-header-uart6'):
+                expected.add(flavour+'/rk3576-nanopi-r76s'+variant+header+'.dtb')
+    check = Audit(edition, SYSTEM)
+    check.check(len(files) == len(expected) and set(files) == expected, 'unexpected-boot-asset')
+    check.check(program('mtype','-i',disk,'::/extlinux/extlinux.conf').startswith(b'DEFAULT stock\n'), 'stock-boot')
+    check.check(program('mtype','-i',disk,'::/R76S13.ID') == b'R76S-R13\n', 'release-marker')
+    STAGE = 'ext4'
+    fs = Ext4(image,528*M)
+    try:
+        for entry in fs.walk():
+            check.visit(*entry)
+    finally:
+        fs.finish()
+    after = image.lstat()
+    require((original.st_dev, original.st_ino, original.st_mtime_ns, original.st_size) ==
+            (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_size))
+    rows = check.finish()
+    rows[0]['fat_entries'] = len(files)
+    return rows
+
+
+def selftest():
+    """In-memory fixtures only. Verify expected rejections without printing data."""
+    rejected = (
+        ('etc/shadow-', b'', 'account-backup'),
+        ('etc/passwd-', b'', 'account-backup'),
+        ('etc/group-', b'', 'account-backup'),
+        ('etc/gshadow-', b'', 'account-backup'),
+        ('root/.cache/mesa_shader_cache/index', b'', 'root-cache'),
+        ('etc/hostid', b'', 'persisted-state'),
+        ('etc/hostid', b'1234', 'persisted-state'),
+        ('etc/machine-id', b'not-empty', 'identity-or-resolver'),
+        ('etc/resolv.conf', b'not-empty', 'identity-or-resolver'),
+        ('var/lib/dbus/machine-id', b'not-a-link', 'dbus-machine-link'),
+        ('var/lib/systemd/random-seed', b'', 'persisted-state'),
+        ('etc/iscsi/initiatorname.iscsi', b'fixed', 'iscsi-identity'),
+        ('etc/ssh/ssh_host_ed25519_key', b'', 'machine-or-service-identity'),
+        ('root/.ssh/authorized_keys', b'', 'ssh-state'),
+        ('var/lib/dhcp/state', b'', 'machine-or-service-identity'),
+        ('var/lib/pve-cluster/config.db', b'', 'machine-or-service-identity'),
+        ('var/lib/bluetooth/controller', b'', 'machine-or-service-identity'),
+        ('var/log/test', b'nonempty', 'nonempty-log'),
+        ('tmp/.temp', b'', 'transient-file'),
+        ('run/stale', b'', 'transient-file'),
+        ('var/cache/apt/pkgcache.bin', b'cache', 'apt-cache'),
+        ('usr/local/bin/.swp', b'', 'project-build-residue'),
+        ('usr/local/sbin/helper', b'exec /build/tool', 'builder-path'),
+        ('etc/environment', b'HTTPS_PROXY=fixture', 'proxy-configuration'),
+        ('etc/wpa_supplicant/profile.conf', b'ssid=fixture', 'wireless-profile'),
+        ('etc/network/interfaces', b'address 192.168.1.1', 'preconfigured-local-address'),
+        ('etc/ssh/sshd_config', b'AuthorizedKeysFile /usr/share/fixture', 'active-support-login'),
+        ('etc/systemd/system/r76s-hostid.service', b'', 'hostid-generation'),
+        ('etc/systemd/system/r76s-keys.service', b'', 'ssh-key-generation'),
+        ('usr/local/libexec/r76s/hostid', b'non-executable', 'hostid-helper'),
+    )
+    for path, value, code in rejected:
+        audit = Audit('pve', SYSTEM)
+        audit.visit(path, stat.S_IFREG | 0o644, len(value), lambda: value)
+        require(audit.bad[code] == 1)
+    safe = Audit('pve', SYSTEM)
+    for path, value in (('etc/resolv.conf', b''), ('etc/machine-id', b''),
+                        ('etc/iscsi/initiatorname.iscsi', b'GenerateName=yes\n'),
+                        ('var/log/pveam.log', b''), ('etc/environment', b'# HTTPS_PROXY=fixture')):
+        safe.visit(path, stat.S_IFREG | 0o644, len(value), lambda: value)
+    safe.visit('var/lib/dbus/machine-id', stat.S_IFLNK, 15, lambda: b'/etc/machine-id')
+    require(not safe.bad)
+    safe.visit('usr/local/bin/dangling', stat.S_IFLNK, 11, lambda: b'/repo/stale')
+    require(safe.bad == {'host-link-target': 1})
+    print('PASS image hygiene controls',len(rejected)+1,'rejections and 6 accepted fixtures')
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('edition',choices=['debian','pve','both'],nargs='?',default='both')
+    p.add_argument('--base',type=Path,default=Path('/build'))
+    p.add_argument('--selftest',action='store_true',help='run only in-memory detection and exclusion fixtures')
+    opts=p.parse_args()
+    selftest()
+    if opts.selftest:
+        return 0
+    require(Path('/.dockerenv').is_file() and Path('/repo/tests/clean-r13').is_file())
+    base=opts.base.resolve(strict=True)
+    require(base.is_relative_to('/build'))
+    entries=[]
+    for edition in (('debian','pve') if opts.edition=='both' else (opts.edition,)):
+        rows=audit_image(base,edition)
+        entries.extend(rows)
+        for row in rows:
+            print(json.dumps(row,sort_keys=True),flush=True)
+    if any(r['findings'] for r in entries):
+        print('FAIL R13 image hygiene')
+        return 1
+    print('PASS R13 image hygiene')
+    return 0
+
+
+if __name__=='__main__':
+    try:
+        sys.exit(main())
+    except Exception as error:
+        print('FAIL R13 audit incomplete during',STAGE,type(error).__name__,file=sys.stderr)
+        sys.exit(2)

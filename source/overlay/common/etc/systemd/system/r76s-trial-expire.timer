@@ -1,0 +1,14 @@
+[Unit]
+Description=Return an unconfirmed R76S firmware trial to stock
+DefaultDependencies=no
+ConditionKernelCommandLine=r76s.trial
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+
+[Timer]
+OnBootSec=240s
+AccuracySec=1s
+RemainAfterElapse=no
+
+[Install]
+WantedBy=sysinit.target

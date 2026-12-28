@@ -1,0 +1,10 @@
+[Unit]
+Description=Wait for a confirmed firmware trial before starting PVE guests
+ConditionKernelCommandLine=r76s.trial
+
+[Path]
+PathExists=/run/r76s-trial-ok
+Unit=r76s-confirmed.target
+
+[Install]
+WantedBy=multi-user.target

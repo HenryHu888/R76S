@@ -1,0 +1,11 @@
+/dist/
+/work/
+/private/
+*.img
+*.img.xz
+*.log
+*.password
+*.pem
+.env
+__pycache__/
+.DS_Store

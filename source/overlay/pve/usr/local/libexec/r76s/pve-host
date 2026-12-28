@@ -1,0 +1,19 @@
+#!/bin/bash
+# Keep pmxcfs' local node on the management subnet as the LAN lease changes.
+set -euo pipefail
+exec 9>/run/lock/r76s-host.lock
+flock -w 10 9
+node=$(hostname -s)
+[[ $node =~ ^[a-zA-Z0-9-]+$ ]]
+addr=$(ip -o -4 addr show dev vmbr0 scope global | awk 'NR==1 {sub("/.*","",$4); print $4}')
+[[ $addr =~ ^[0-9]+(\.[0-9]+){3}$ ]] || exit 1
+# Respect manually maintained hosts files after the marker is removed.
+grep -q ' # r76s-lan$' /etc/hosts || exit 0
+current=$(awk '/ # r76s-lan$/ {print $1; exit}' /etc/hosts)
+[[ $addr != "$current" ]] || exit 0
+tmp=$(mktemp /etc/.r76s-hosts.XXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+awk -v ip="$addr" -v n="$node" '/ # r76s-lan$/ {print ip" "n".home.arpa "n" # r76s-lan";next} {print}' /etc/hosts >"$tmp"
+chmod 0644 "$tmp"
+mv -f "$tmp" /etc/hosts
+logger -t r76s-lan "Local node $node is on $addr (vmbr0)"

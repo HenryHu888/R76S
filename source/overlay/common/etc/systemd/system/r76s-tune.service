@@ -1,0 +1,12 @@
+[Unit]
+Description=Tune R76S CPU, memory, Ethernet queues, storage and LEDs
+After=networking.service systemd-modules-load.service r76s-ports.service local-fs.target
+Before=pve-guests.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/r76s/tune
+RemainAfterExit=true
+
+[Install]
+WantedBy=multi-user.target

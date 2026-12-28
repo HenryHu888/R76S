@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Download pinned inputs, verify SHA-256 and expand the small patch sets."""
+import argparse
+import getpass
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+import tempfile
+from urllib.parse import urlsplit
+
+root = Path(__file__).resolve().parent.parent
+downloads = root / "work/downloads"
+trees = root / "work/src"
+args = argparse.ArgumentParser()
+args.add_argument("--offline", action="store_true", help="reject missing inputs")
+opts = args.parse_args()
+os.umask(0o077)
+downloads.mkdir(parents=True, exist_ok=True)
+trees.mkdir(parents=True, exist_ok=True)
+token = None
+
+def sha(path):
+    with path.open("rb") as data:
+        return hashlib.file_digest(data, "sha256").hexdigest()
+
+def fetch(name, url, expected):
+    global token
+    dest = downloads / name
+    dest.parent.mkdir(exist_ok=True)
+    if dest.exists():
+        if sha(dest) != expected:
+            raise SystemExit(f"{dest} differs from the lockfile. Check the file before replacing it.")
+        return
+    if opts.offline:
+        raise SystemExit(f"Missing cached file {dest}")
+    print("Downloading", name, flush=True)
+    config = ""
+    flags = ["-L"]
+    if urlsplit(url).hostname == "git.cooluc.com":
+        if token is None:
+            token = getpass.getpass("Read-only token for git.cooluc.com (not saved): ")
+        if not token or not token.isalnum() or not token.isascii():
+            raise SystemExit("No valid read-only token")
+        config = f'header = "Authorization: token {token}"\n'
+        flags = []  # Never redirect authenticated requests.
+    fd, tmp = tempfile.mkstemp(dir=dest.parent)
+    os.close(fd)
+    try:
+        subprocess.run(["curl","-q","--config","-", "--fail","--silent","--show-error",
+            "--retry","4","--proto","=https","--proto-redir","=https",
+            "--connect-timeout","30", *flags, "-o", tmp, url], input=config.encode(), check=True)
+        if sha(Path(tmp)) != expected:
+            raise SystemExit(f"SHA-256 mismatch for {name}")
+        os.replace(tmp, dest)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+def tree(archive, folder):
+    dest = trees / folder
+    with tempfile.TemporaryDirectory(dir=trees) as temp:
+        with tarfile.open(downloads / archive) as src:
+            src.extractall(temp, filter="data")
+        [source] = Path(temp).iterdir()
+        if not dest.exists():
+            shutil.move(source, dest)
+        else:
+            # Keep checkout metadata, and never replace user edits silently.
+            for f in source.rglob("*"):
+                if not f.is_file():
+                    continue
+                other = dest / f.relative_to(source)
+                if not other.is_file() or sha(f) != sha(other):
+                    raise SystemExit(f"Local tree differs from pinned sources in {other}")
+
+rows = [line.split() for line in (root/"config/sources.lock").read_text().splitlines() if line.strip()]
+for digest, name, url in rows:
+    fetch(name, url, digest)
+print(f"{len(rows)} input hashes verified")
+for archive, dest in [("cooluc-rockchip.tar.gz", "cool-rockchip"), ("cooluc-rknpu.tar.gz", "cool-npu"),
+                      ("rk3576-extra.tar.gz", "rk3576-extra"), ("rknpu-module.tar.gz", "rknpu-module")]:
+    tree(archive, dest)
+    print("Verified", dest)

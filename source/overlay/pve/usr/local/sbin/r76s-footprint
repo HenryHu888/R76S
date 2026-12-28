@@ -1,0 +1,72 @@
+#!/usr/bin/python3
+"""Measure proportional memory without logging command lines, usernames, or keys."""
+import argparse
+import json
+import os
+from pathlib import Path
+import statistics
+import sys
+import time
+
+CONTROL=('pve-ha-lrm.service','pve-ha-crm.service','corosync.service','watchdog-mux.service',
+         'ceph.target','ceph-fuse.target','rbdmap.service')
+CORE=('pve-cluster.service','pveproxy.service','pvedaemon.service','pvestatd.service',
+      'pvescheduler.service','lxcfs.service','spiceproxy.service','pve-firewall.service',
+      'pvefw-logger.service','proxmox-firewall.service','pve-notify-worker.service',
+      'pve-lxc-syscalld.service','qmeventd.service','rrdcached.service')
+def sample():
+    table={k:dict(processes=0,pss_kib=0,private_kib=0) for k in (*CORE,*CONTROL)}
+    total=0
+    errors=0
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            service=next((s for s in (proc/'cgroup').read_text().strip().split('/') if s in table),None)
+            rollup=(proc/'smaps_rollup').read_text().splitlines()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            errors+=1
+            continue
+        vals={x.split(':',1)[0]:int(x.split()[1]) for x in rollup
+              if x.startswith(('Pss:','Private_Clean:','Private_Dirty:'))}
+        if 'Pss' not in vals:
+            errors+=1
+            continue
+        total+=vals['Pss']
+        if service:
+            p=table[service]
+            p['processes']+=1
+            p['pss_kib']+=vals.get('Pss',0)
+            p['private_kib']+=vals.get('Private_Clean',0)+vals.get('Private_Dirty',0)
+    return dict(total_pss_kib=total,core_pss_kib=sum(table[k]['pss_kib'] for k in CORE),
+                standalone_savings_group_pss_kib=sum(table[k]['pss_kib'] for k in CONTROL),
+                services=table,read_errors=errors,uptime_s=round(time.clock_gettime(time.CLOCK_BOOTTIME),2))
+def standalone(s):
+    required=('pve-cluster','pveproxy','pvedaemon','pvestatd','pvescheduler','lxcfs')
+    return (not s['read_errors'] and s['total_pss_kib']>=s['core_pss_kib']>0
+        and s['standalone_savings_group_pss_kib']==0
+        and all(s['services'][svc+'.service']['pss_kib']>0 for svc in required)
+        and all(s['services'][svc]['processes']==0 for svc in CONTROL))
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--samples',type=int,default=5)
+    p.add_argument('--interval',type=int,default=3)
+    p.add_argument('--require-standalone',action='store_true',
+                   help='require the PVE management services, zero control group processes and no read errors')
+    args=p.parse_args()
+    if os.geteuid()!=0 or Path('/etc/r76s/edition').read_text().strip()!='pve':
+        p.error('PVE host root required')
+    if not 1<=args.samples<=120 or not 1<=args.interval<=120:
+        p.error('samples and interval must be in 1..120')
+    snapshots=[]
+    for n in range(args.samples):
+        if n:time.sleep(args.interval)
+        snapshots.append(sample())
+    out={k:statistics.median([s[k] for s in snapshots]) for k in snapshots[0] if k.endswith('_kib')}
+    out.update(samples=snapshots,sample_interval_seconds=args.interval,
+               schema=1,standalone=all(standalone(s) for s in snapshots))
+    print(json.dumps(out,indent=1))
+    return int(any(s['read_errors'] for s in snapshots) or (args.require_standalone and not out['standalone']))
+if __name__=='__main__':
+    sys.exit(main())

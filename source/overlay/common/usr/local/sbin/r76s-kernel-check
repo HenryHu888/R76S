@@ -1,0 +1,71 @@
+#!/usr/bin/python3
+"""Read-only R76S kernel and module inventory verification. Extra DKMS modules may coexist."""
+from pathlib import Path
+import argparse
+import hashlib
+import re
+import subprocess as sp
+import sys
+
+KERNELS={'lts':'6.18.71-r76s-r13', 'bsp':'6.12.81-r76s-media-r13'}
+REQUIRED={'r8125','r76s_msi','zfs','spl','panfrost'}
+MEDIA={'rocket','rknpu','rk3576_crypto','rga3','rk_vcodec'}
+def need(cond,reason):
+    if not cond: raise ValueError(reason)
+
+def sha(p):
+    with p.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+
+def inventory(data,k):
+    v=KERNELS[k]
+    module_dir='usr/lib/modules/'+v+'/'
+    expected={'boot/firmware/'+k+'/Image','boot/config-'+v,'boot/System.map-'+v,'usr/src/linux-headers-'+v+'/Module.symvers'}
+    items={}
+    names={}
+    for line in data.splitlines():
+        digest,sep,rel=line.partition('  ')
+        need(sep and re.fullmatch(r'[0-9a-f]{64}',digest) and rel not in items,'malformed or duplicate record')
+        if rel not in expected:
+            need(rel.startswith(module_dir) and rel.endswith('.ko.zst') and re.fullmatch(r'[A-Za-z0-9_./+-]+',rel)
+                 and str(Path(rel))==rel and '..' not in Path(rel).parts,'unrecognized module path')
+            name=rel.rsplit('/',1)[1][:-7]
+            if name in REQUIRED|MEDIA:
+                need(name not in names,'duplicate module '+name)
+                names[name]=rel
+        items[rel]=digest
+    need(expected<=set(items) and len(items)>1500,'incomplete kernel inventory')
+    need(REQUIRED<=set(names) and (k=='bsp' or MEDIA<=set(names)),'critical modules missing')
+    return items, names
+
+def verify(root,boot,k,quick=False):
+    v=KERNELS[k]
+    manifest=root/'etc/r76s'/('kernel-'+k+'.sha256')
+    entries,names=inventory(manifest.read_text(),k)
+    image_rel='boot/firmware/'+k+'/Image'
+    checked=0
+    for rel,h in entries.items():
+        if quick and rel not in names.values() and rel.endswith('.ko.zst'):continue
+        file=boot/k/'Image' if rel==image_rel else root/rel
+        need(file.is_file() and not file.is_symlink() and sha(file)==h,'missing or changed '+rel)
+        checked+=1
+    package='r76s-zfs-modules-'+k+'-'+v
+    recorded=sp.check_output(['dpkg-query','--admindir='+str(root/'var/lib/dpkg'),'-W',
+        '-f=${db:Status-Status} ${X-R76S-Kernel-SHA256}',package],text=True,timeout=8).strip()
+    need(recorded=='installed '+entries[image_rel],'ZFS does not match '+k+' Image')
+    for name,rel in sorted(names.items()):
+        found=sp.check_output(['modinfo','-b',str(root),'-k',v,'-n',name],text=True,timeout=8).strip()
+        need(Path(found).resolve(strict=True)==(root/rel).resolve(strict=True),'unexpected module selected for '+name)
+    return v,checked,len(entries),len(names),sha(manifest)
+
+def main():
+    arg=argparse.ArgumentParser(description=__doc__)
+    arg.add_argument('kernel',nargs='?',choices=['lts','bsp','both'],default='both')
+    arg.add_argument('--quick',action='store_true',help='check Image, metadata and critical drivers only')
+    args=arg.parse_args()
+    for k in (KERNELS if args.kernel=='both' else [args.kernel]):
+        v,n,total,resolved,digest=verify(Path('/'),Path('/boot/firmware'),k,args.quick)
+        print(f'PASS {v} {n}/{total} files, {resolved} module paths, ZFS matches Image, inventory {digest}')
+if __name__=='__main__':
+    try:main()
+    except (ValueError,OSError,sp.SubprocessError) as exc:
+        sys.exit('R76S kernel check failed: '+str(exc))

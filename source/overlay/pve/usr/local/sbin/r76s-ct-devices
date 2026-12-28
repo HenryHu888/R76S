@@ -1,0 +1,110 @@
+#!/usr/bin/python3
+"""Propose PVE devN assignments for a trusted local container. No changes without --apply."""
+import argparse
+from pathlib import Path
+import os
+import re
+import shlex
+import subprocess
+
+PCT = "/usr/sbin/pct"
+CLASSES = ("video", "gpu", "npu", "v4l2")
+def inventory():
+    found = {key: set() for key in CLASSES}
+    def add(kind, p):
+        p = Path(p)
+        if p.is_char_device() and not p.is_symlink() and re.fullmatch("/dev/[a-zA-Z0-9_/.-]+", str(p)):
+            found[kind].add(str(p))
+    for key, node in [("video","mpp_service"), ("video","rga"), ("npu","rknpu"), ("gpu","mali0")]:
+        add(key, "/dev/" + node)
+    for subsystem, prefix, target in [("drm","renderD","dri/"), ("accel","accel","accel/"),
+                                      ("video4linux","video",""), ("media","media","")]:
+        for dev in Path("/sys/class",subsystem).glob(prefix+"[0-9]*"):
+            driver = (dev/"device/driver").resolve().name.lower()
+            name = (dev/"name").read_text().strip().lower() if (dev/"name").exists() else ""
+            if driver in ("rknpu","rocket","rockchip-rknpu") or (subsystem == "accel" and (dev/"device").resolve().name == "rknn"):
+                key = "npu"
+            elif driver in ("panfrost","panthor","bifrost_kbase"):
+                key = "gpu"
+            elif any(x in driver+" "+name for x in ("rkvdec","rockchip-vdec","hantro","rockchip-vpu")):
+                key = "v4l2"
+            else:
+                continue
+            add(key, "/dev/"+target+dev.name)
+    for key in ("video","npu","v4l2"):
+        if found[key]:
+            for name in ("system","system-uncached","cma","cma-uncached","dma32","system-dma32","system-uncached-dma32"):
+                add(key,"/dev/dma_heap/"+name)
+    return found
+
+def build_args(config, paths, gid):
+    slots = set()
+    mapped = set()
+    for line in config.splitlines():
+        m = re.match(r"^dev(\d+):\s*(.+)",line)
+        if not m:
+            continue
+        slots.add(int(m[1]))
+        for field in m[2].split(","):
+            candidate = field.removeprefix("path=")
+            if candidate.startswith("/dev/"):
+                mapped.add(candidate)
+    new = sorted(paths-mapped)
+    free = sorted(set(range(256))-slots)
+    if len(free) < len(new):
+        raise ValueError("Insufficient free devN slots")
+    params, added = [], []
+    for i, path in zip(free, new):
+        added.append("dev"+str(i))
+        params.extend(("--"+added[-1], f"{path},uid=0,gid={gid},mode=0660"))
+    return params, added
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("vmid",nargs="?",type=int,help="CT ID. Omit to list detected hardware")
+    p.add_argument("devices",nargs="*",metavar="KIND",help="video gpu npu v4l2")
+    p.add_argument("--gid",type=int,default=44,help="GID inside the CT (Debian video is 44)")
+    p.add_argument("--apply",action="store_true",help="apply the proposed devN entries to a stopped, trusted CT")
+    args = p.parse_args()
+    hw = inventory()
+    for name in CLASSES:
+        print(name, " ".join(sorted(hw[name])) or "(not detected)")
+    if args.vmid is None and not args.apply:
+        return
+    if args.vmid is None or not 100 <= args.vmid <= 999999999 or not 0 <= args.gid < 65536:
+        p.error("invalid CT ID or container group")
+    if not args.devices or any(key not in CLASSES for key in args.devices):
+        p.error("choose video, gpu, npu or v4l2")
+    missing = [k for k in args.devices if not hw[k]]
+    if missing:
+        p.error("no matching device for " + ", ".join(missing))
+    if os.geteuid() or not Path("/etc/pve").is_mount():
+        p.error("run on the local PVE host as root")
+    vmid = str(args.vmid)
+    conf = Path("/etc/pve/lxc") / (vmid+".conf")
+    if not conf.is_file():
+        p.error("container is not local to this node")
+    config = subprocess.check_output([PCT,"config",vmid],text=True)
+    if re.search(r"^lock:",config,re.MULTILINE):
+        p.error("container is locked")
+    paths = set.union(*(hw[key] for key in args.devices))
+    params, added = build_args(config,paths,args.gid)
+    if not params:
+        print("All detected devices are already assigned. No changes.")
+        return
+    cmd = [PCT,"set",vmid] + params
+    print(shlex.join(cmd))
+    print("Review slot contents before undoing with",shlex.join([PCT,"set",vmid,"--delete",",".join(added)]))
+    if not args.apply:
+        print("Preview only. Device access shares the host driver. Apply only to a trusted CT.")
+        return
+    status = subprocess.check_output([PCT,"status",vmid],text=True).strip()
+    if status != "status: stopped":
+        p.error("stop this CT before changing devices")
+    if subprocess.check_output([PCT,"config",vmid],text=True) != config:
+        p.error("configuration changed, preview again")
+    subprocess.run(cmd,check=True)
+    print("Device assignment completed. Recheck after a kernel profile change.")
+
+if __name__ == "__main__":
+    main()

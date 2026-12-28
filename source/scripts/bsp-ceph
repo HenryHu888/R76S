@@ -1,0 +1,35 @@
+#!/usr/bin/python3
+"""Apply the pinned upstream Ceph 6.12 sources only on the vendor tree."""
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess as sp
+import tempfile
+
+if not __debug__:raise SystemExit("Run without -O")
+root=Path(__file__).resolve().parents[1]/"build/bsp-ceph"
+def digest(path):
+    if path.is_symlink():raise SystemExit("unexpected symlink")
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+patch=root/"ceph.patch"
+index=root/"sources.json"
+assert digest(patch)=="6cd4dd447590ec8685c63a820a2087aaba70ce981abb686f544614ea09fa21e3"
+assert digest(index)=="d543af611cf83cf6936b1265bd3947c7c1f168ecefff94b3062b8f5f1806c8f0"
+pins={Path(f):pair for f,pair in json.loads(index.read_bytes())["inputs"].items()}
+assert len(pins)==35 and all(not p.is_absolute() and ".." not in p.parts for p in pins)
+if not all(digest(p)==end for p,(_,end) in pins.items()):
+    assert all(digest(p)==start for p,(start,_) in pins.items()),"Unrecognized BSP Ceph sources"
+    with tempfile.TemporaryDirectory() as wd:
+        stage=Path(wd)
+        for p,(start,_) in pins.items():
+            if start:
+                (stage/p).parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(p,stage/p)
+        sp.run(["git","apply","--whitespace=error",patch],cwd=stage,check=True)
+        assert all(digest(stage/p)==end for p,(_,end) in pins.items())
+        for p in pins:
+            p.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(stage/p,p)
+for p,(_,end) in pins.items():assert digest(p)==end,p
+print("PASS BSP native Ceph client, 35 pinned source files")

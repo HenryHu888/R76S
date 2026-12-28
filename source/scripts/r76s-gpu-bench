@@ -1,0 +1,350 @@
+#!/usr/bin/python3
+"""Offscreen RK3576 GLES benchmark. Checks hardware, rendered pixels and temperatures."""
+import argparse
+import contextlib
+import ctypes as c
+import datetime
+import json
+import multiprocessing as mp
+import os
+from pathlib import Path
+import re
+import runpy
+import signal
+import time
+
+U,I,F,B,V,S=c.c_uint32,c.c_int32,c.c_float,c.c_uint8,c.c_void_p,c.c_char_p
+PU,PI=c.POINTER(U),c.POINTER(I)
+SAFE="/usr/local/sbin/r76s-bench"
+WIDTH,HEIGHT=1280,720
+ROUNDS=24
+VERTEX=b"""attribute vec2 pos;
+varying highp vec2 coord;
+void main() { coord=pos; gl_Position=vec4(pos,0.,1.); }"""
+FRAGMENT=("""precision highp float;
+varying highp vec2 coord;
+uniform vec2 halfsize;
+uniform float seed;
+void main() {
+    highp vec3 v=vec3(floor((coord+vec2(1.))*halfsize),seed);
+    for(int i=0; i<%d; i++) {
+        highp float k=float(i);
+        v=mod(v*vec3(3.,5.,7.)+v.yzx*vec3(2.,4.,8.)+vec3(k,seed,k+seed),256.);
+    }
+    gl_FragColor=vec4(v/255.,1.);
+}"""%ROUNDS).encode("ascii")
+
+def require(ok,reason):
+    if not ok:
+        raise ValueError(reason)
+
+def expected(x,y,seed):
+    a,b,d=x,y,seed
+    for k in range(ROUNDS):
+        a,b,d=(a*3+b*2+k)%256,(b*5+d*4+seed)%256,(d*7+a*8+k+seed)%256
+    return a,b,d,255
+
+def check_renderer(name):
+    require(re.search(r"\b(Mali|Panfrost)\b",name,re.I) and
+            not re.search("software|pipe|swrast|swiftshader|virgl|zink",name,re.I),
+            "hardware Mali renderer required, received "+name)
+
+def symbols(lib,defs):
+    handle=c.CDLL(lib)
+    for name,result,*args in defs:
+        fn=getattr(handle,name)
+        fn.argtypes=args
+        fn.restype=result
+    return handle
+
+def libraries():
+    e=symbols("libEGL.so.1",[
+        ("eglGetPlatformDisplay",V,U,V,V),("eglGetDisplay",V,V),
+        ("eglInitialize",U,V,PI,PI),("eglBindAPI",U,U),("eglChooseConfig",U,V,PI,c.POINTER(V),I,PI),
+        ("eglGetError",I),("eglCreateContext",V,V,V,V,PI),("eglCreatePbufferSurface",V,V,V,PI),
+        ("eglMakeCurrent",U,V,V,V,V),("eglDestroyContext",U,V,V),("eglDestroySurface",U,V,V),
+        ("eglTerminate",U,V),("eglQueryString",S,V,I)])
+    g=symbols("libGLESv2.so.2",[
+        ("glGetString",S,U),("glGetError",U),("glCreateShader",U,U),
+        ("glShaderSource",None,U,I,c.POINTER(S),PI),("glCompileShader",None,U),
+        ("glGetShaderiv",None,U,U,PI),("glGetShaderInfoLog",None,U,I,PI,V),
+        ("glDeleteShader",None,U),("glCreateProgram",U),("glAttachShader",None,U,U),
+        ("glBindAttribLocation",None,U,U,S),("glLinkProgram",None,U),("glGetProgramiv",None,U,U,PI),
+        ("glGetProgramInfoLog",None,U,I,PI,V),("glGetUniformLocation",I,U,S),
+        ("glUseProgram",None,U),("glDeleteProgram",None,U),("glUniform1f",None,I,F),("glUniform2f",None,I,F,F),
+        ("glViewport",None,I,I,I,I),("glEnableVertexAttribArray",None,U),
+        ("glVertexAttribPointer",None,U,I,U,B,I,V),("glDrawArrays",None,U,I,I),
+        ("glDisable",None,U),("glFinish",None),("glReadPixels",None,I,I,I,I,U,U,V),
+        ("glGenTextures",None,I,PU),("glBindTexture",None,U,U),("glTexParameteri",None,U,U,I),
+        ("glTexImage2D",None,U,I,I,I,I,I,U,U,V),("glDeleteTextures",None,I,PU),
+        ("glGenFramebuffers",None,I,PU),("glBindFramebuffer",None,U,U),
+        ("glFramebufferTexture2D",None,U,U,U,U,I),("glCheckFramebufferStatus",U,U),
+        ("glDeleteFramebuffers",None,I,PU)])
+    gbm=symbols("libgbm.so.1",[("gbm_create_device",V,I),("gbm_device_destroy",None,V)])
+    return e,g,gbm
+
+def open_display(e,gbm,close,bsp):
+    if bsp:
+        for p in sorted(Path("/dev/dri").glob("card[0-9]*")):
+            with contextlib.ExitStack() as trial:
+                try:
+                    fd=os.open(p,os.O_RDWR|os.O_CLOEXEC)
+                except OSError:
+                    continue
+                trial.callback(os.close,fd)
+                device=gbm.gbm_create_device(fd)
+                if not device:
+                    continue
+                trial.callback(gbm.gbm_device_destroy,device)
+                d=e.eglGetPlatformDisplay(0x31D7,device,None)  # EGL_PLATFORM_GBM_KHR
+                if d and e.eglInitialize(d,None,None):
+                    close.callback(trial.pop_all().close)
+                    return d
+        d=e.eglGetDisplay(None)
+    else:
+        d=e.eglGetPlatformDisplay(0x31DD,None,None)  # EGL_PLATFORM_SURFACELESS_MESA
+    require(d and e.eglInitialize(d,None,None),f"cannot initialize EGL ({e.eglGetError():#x})")
+    return d
+
+def setup(e,g,gbm,close,bsp):
+    def ints(*args):
+        return (I*(len(args)+1))(*args,0x3038)
+    d=open_display(e,gbm,close,bsp)
+    close.callback(e.eglTerminate,d)
+    cfg,count=V(),I()
+    attrs=ints(0x3033,1,0x3040,4,0x3024,8,0x3023,8,0x3022,8)
+    require(e.eglBindAPI(0x30a0) and e.eglChooseConfig(d,attrs,c.byref(cfg),1,c.byref(count)) and count.value,
+            f"cannot choose GLES2 pbuffer ({e.eglGetError():#x})")
+    ctx=e.eglCreateContext(d,cfg,None,ints(0x3098,2))
+    require(ctx,f"cannot create GLES2 context ({e.eglGetError():#x})")
+    close.callback(e.eglDestroyContext,d,ctx)
+    surface=e.eglCreatePbufferSurface(d,cfg,ints(0x3057,16,0x3056,16))
+    require(surface,f"cannot create pbuffer ({e.eglGetError():#x})")
+    close.callback(e.eglDestroySurface,d,surface)
+    require(e.eglMakeCurrent(d,surface,surface,ctx),f"eglMakeCurrent ({e.eglGetError():#x})")
+    close.callback(e.eglMakeCurrent,d,None,None,None)
+    renderer=(g.glGetString(0x1F01) or b"").decode()
+    check_renderer(renderer)
+    return dict(renderer=renderer,gl=g.glGetString(0x1F02).decode(),egl=e.eglQueryString(d,0x3053).decode())
+
+def verify_gl(g):
+    code=g.glGetError()
+    require(not code,f"OpenGL ES error {code:#x}")
+
+def make_workload(g,close,w,h):
+    program=g.glCreateProgram()
+    require(program,"glCreateProgram")
+    close.callback(g.glDeleteProgram,program)
+    ok=I()
+    def compiled(obj,test,kind,info):
+        test(obj,kind,c.byref(ok))
+        if not ok.value:
+            msg=c.create_string_buffer(1024)
+            info(obj,len(msg),None,msg)
+            raise ValueError("shader setup failed "+msg.value.decode(errors="replace"))
+    for kind,src in ((0x8B31,VERTEX),(0x8B30,FRAGMENT)):
+        shader=g.glCreateShader(kind)
+        require(shader,"glCreateShader")
+        close.callback(g.glDeleteShader,shader)
+        g.glShaderSource(shader,1,c.byref(S(src)),None)
+        g.glCompileShader(shader)
+        compiled(shader,g.glGetShaderiv,0x8B81,g.glGetShaderInfoLog)
+        g.glAttachShader(program,shader)
+    g.glBindAttribLocation(program,0,b"pos")
+    g.glLinkProgram(program)
+    compiled(program,g.glGetProgramiv,0x8B82,g.glGetProgramInfoLog)
+    g.glUseProgram(program)
+    seed_at=g.glGetUniformLocation(program,b"seed")
+    half_at=g.glGetUniformLocation(program,b"halfsize")
+    require(seed_at>=0 and half_at>=0,"missing shader uniform")
+    g.glUniform2f(half_at,w/2,h/2)
+    texture,frame=U(),U()
+    g.glGenTextures(1,c.byref(texture))
+    close.callback(g.glDeleteTextures,1,c.byref(texture))
+    g.glBindTexture(0x0DE1,texture)
+    for flag,value in [(0x2801,0x2600),(0x2800,0x2600),(0x2802,0x812F),(0x2803,0x812F)]:
+        g.glTexParameteri(0x0DE1,flag,value)
+    g.glTexImage2D(0x0DE1,0,0x1908,w,h,0,0x1908,0x1401,None)
+    g.glGenFramebuffers(1,c.byref(frame))
+    close.callback(g.glDeleteFramebuffers,1,c.byref(frame))
+    g.glBindFramebuffer(0x8D40,frame)
+    g.glFramebufferTexture2D(0x8D40,0x8CE0,0x0DE1,texture,0)
+    require(g.glCheckFramebufferStatus(0x8D40)==0x8CD5,"incomplete framebuffer")
+    vertices=(F*6)(-1,-1,3,-1,-1,3)
+    g.glDisable(0x0BD0)  # GL_DITHER
+    g.glViewport(0,0,w,h)
+    g.glEnableVertexAttribArray(0)
+    g.glVertexAttribPointer(0,2,0x1406,0,0,vertices)
+    verify_gl(g)
+    return vertices,seed_at
+
+def pixels(g,w,h,seed):
+    rgba=(B*4)()
+    coords=[(0,0),(w-1,0),(0,h-1),(w-1,h-1),(w//2,h//2),
+            (w//7,3*h//7),(5*w//7,h//7),((seed*37)%w,(seed*71)%h)]
+    for x,y in coords:
+        g.glReadPixels(x,y,1,1,0x1908,0x1401,rgba)
+        ref=expected(x,y,seed)
+        require(all(abs(a-b)<=1 for a,b in zip(rgba,ref)),f"bad pixel at {x},{y}, got {tuple(rgba)} expected {ref}")
+    verify_gl(g)
+    return len(coords)
+
+def render(bsp,w,h,seconds):
+    with contextlib.ExitStack() as close:
+        e,g,gbm=libraries()
+        info=setup(e,g,gbm,close,bsp)
+        # Keep the client vertex array alive until the final draw.
+        vertices,loc=make_workload(g,close,w,h)
+        def draw(seed):
+            g.glUniform1f(loc,seed)
+            g.glDrawArrays(4,0,len(vertices)//2)
+            g.glFinish()
+            verify_gl(g)
+        for seed in (0,255):
+            draw(seed)
+            pixels(g,w,h,seed)
+        frames=0
+        checked=0
+        start=time.monotonic()
+        while True:
+            seed=(frames*73+29)%256
+            draw(seed)
+            frames+=1
+            last=time.monotonic()-start>=seconds
+            if frames%16==1 or last:
+                checked+=pixels(g,w,h,seed)
+            if last:
+                break
+        elapsed=time.monotonic()-start
+        require(frames>=2,"fewer than two frames completed")
+        return dict(**info,width=w,height=h,shader_rounds=ROUNDS,frames=frames,checked_pixels=checked,
+                    seconds=round(elapsed,6),frames_per_s=round(frames/elapsed,3),
+                    megapixels_per_s=round(w*h*frames/(elapsed*1e6),3))
+
+def worker(conn,args):
+    try:
+        signal.signal(signal.SIGTERM,signal.SIG_DFL)
+        conn.send((True,render(*args)))
+    except Exception as e:
+        conn.send((False,str(e)))
+    finally:
+        conn.close()
+
+def temperatures(read,keys,limit):
+    values=read()
+    gpu=[v for k,v in values.items() if "gpu" in k.lower()]
+    require(gpu and set(values)==keys,"GPU temperature unavailable or sensor lost")
+    require(all(-20<v<limit for v in values.values()),"thermal cutoff or invalid sensor")
+    return max(values.values()),max(gpu)
+
+def monitored(args,read,limit,clock_tree=None):
+    ctx=mp.get_context("fork")
+    keys=set(read())
+    samples=[]
+    clocks=[]
+    start=time.monotonic()
+    def update():
+        samples.append([round(time.monotonic()-start,3),*temperatures(read,keys,limit)])
+        if clock_tree:
+            data=clock_tree(Path("/sys"))
+            rates={k:v for k,v in data.items() if k in ("clk_gpu","clk_gpu_src_pre","scmi_clk_gpu")}
+            if rates:
+                clocks.append({"seconds":samples[-1][0],"rates":rates})
+    update()
+    parent,child=ctx.Pipe(duplex=False)
+    process=ctx.Process(target=worker,args=(child,args))
+    process.start()
+    child.close()
+    try:
+        while True:
+            ready=parent.poll(0.25)
+            update()
+            require(time.monotonic()-start<args[-1]+30,"GPU timeout")
+            if ready:
+                break
+            require(process.is_alive() or parent.poll(),"renderer exited unexpectedly")
+        ok,result=parent.recv()
+        process.join(2)
+        require(process.exitcode==0,"renderer process did not exit cleanly")
+        if not ok:
+            raise ValueError(result)
+    finally:
+        parent.close()
+        if process.is_alive():
+            process.terminate()
+            process.join(2)
+        if process.is_alive():
+            process.kill()
+            process.join(2)
+    result.update(peak_c=max(x[1] for x in samples),peak_gpu_c=max(x[2] for x in samples),
+                  seconds_peak_and_gpu_c=samples,gpu_clock_tree=clocks)
+    return result
+
+def summarize_gpu(clocks):
+    # Keep nominal devfreq OPPs separate from gate and firmware readbacks.
+    active=matched=streak=longest=0
+    for sample in clocks:
+        rates=sample["rates"]
+        gpu=rates.get("clk_gpu",{})
+        src=rates.get("clk_gpu_src_pre",{})
+        fw=rates.get("scmi_clk_gpu",{})
+        if (gpu.get("enable_count") or 0)>0:
+            active+=1
+            if (src.get("parent")=="cpll" and gpu.get("cur_Hz")==1000000000 and
+                src.get("cur_Hz")==1000000000 and fw.get("cur_Hz")==1000000000):
+                matched+=1
+                streak+=1
+                longest=max(streak,longest)
+                continue
+        streak=0
+    return {"active_samples":active,"matched_1ghz":matched,"consecutive_1ghz":longest}
+
+def board():
+    ids=Path("/proc/device-tree/compatible").read_bytes().split(b"\0")
+    require(b"rockchip,rk3576" in ids and set(ids)&{b"friendlyelec,nanopi-r76s",b"friendlyarm,nanopi-r76s"},
+            "R76S hardware required")
+    profile=re.search(r"\br76s\.profile=(turbo|open|stock|bsp)\b",Path("/proc/cmdline").read_text())
+    require(profile and os.uname().machine=="aarch64","expected R76S ARM64 boot profile")
+    if profile[1]=="bsp":
+        require(os.getenv("R76S_MALI")=="1" and Path("/dev/mali0").is_char_device(),
+                "BSP needs /dev/mali0 and the vendor wrapper, review r76s-mali --license")
+    else:
+        require(not os.getenv("R76S_MALI") and any(p.is_char_device() for p in Path("/dev/dri").glob("renderD*")),
+                "Panfrost needs a DRM render device and the system libraries")
+    return profile[1]
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--seconds",type=int,default=10,help="5 to 120 seconds")
+    p.add_argument("--out",type=Path,required=True,help="new JSON file")
+    p.add_argument("--require-1ghz",action="store_true",help="require three consecutive enabled CPLL, CRU and SCMI 1 GHz readings")
+    args=p.parse_args()
+    require(5<=args.seconds<=120,"seconds out of range")
+    require(not args.out.exists() and not args.out.is_symlink() and args.out.parent.is_dir(),"choose a new output file")
+    profile=board()
+    require(not args.require_1ghz or profile in ("turbo","open"),"1 GHz check requires turbo or open")
+    safety=runpy.run_path(SAFE)
+    for sig in (signal.SIGHUP,signal.SIGTERM):
+        signal.signal(sig,safety["cancel"])
+    limit=min(safety["LIMIT"],82.0)
+    started=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    clock_tree=runpy.run_path("/usr/local/sbin/r76s-monitor")["clock_tree"]
+    info=monitored((profile=="bsp",WIDTH,HEIGHT,args.seconds),safety["temperatures"],limit,clock_tree)
+    info.update(schema=1,started_utc=started,profile=profile,kernel=os.uname().release,cutoff_c=limit)
+    stats=summarize_gpu(info["gpu_clock_tree"])
+    info["clock_readback"]=stats
+    with args.out.open("x") as f:
+        json.dump(info,f,indent=2)
+        f.write("\n")
+    print(info["renderer"],info["frames"],"frames,",info["frames_per_s"],"frames/s,",
+          info["checked_pixels"],"pixel checks,",info["peak_gpu_c"],"C GPU peak")
+    print("CPLL, CRU and SCMI agree on 1 GHz in",stats["matched_1ghz"],"of",
+          stats["active_samples"],"samples with the GPU clock enabled")
+    require(not args.require_1ghz or stats["consecutive_1ghz"]>=3,
+            "no three consecutive 1 GHz readings. Check cooling, /sys/kernel/debug/clk and the saved report")
+
+if __name__=="__main__":
+    try:
+        main()
+    except (OSError,ValueError,RuntimeError,EOFError,AttributeError) as e:
+        raise SystemExit(f"Stopped: {e}")

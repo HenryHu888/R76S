@@ -1,0 +1,381 @@
+#!/usr/bin/python3
+"""Host-only RKNN model fixture, ctypes interface and failure-path regression."""
+import argparse
+import base64
+import contextlib
+import io
+import zlib
+import hashlib
+import json
+import multiprocessing as mp
+import os
+from pathlib import Path
+import resource
+import runpy
+import struct
+import subprocess as sp
+import tempfile
+
+repo = Path(__file__).resolve().parents[1]
+script = repo / "scripts/rknn-model-check"
+unit = runpy.run_path(str(script))
+assert __debug__
+
+
+def refuse(needle, function, *args, **kwargs):
+    try:
+        function(*args, **kwargs)
+    except (OSError, ValueError, RuntimeError) as exc:
+        assert needle in str(exc), (needle, str(exc))
+    else:
+        raise AssertionError(f"Unexpected acceptance: {needle}")
+
+
+channels = runpy.run_path(str(script.with_name("r76s-monitor")))["CHANNELS"]
+for version in ("6.18.71-r76s", "6.12.81-r76s-media"):
+    r13 = version + "-r13"
+    layouts = {version: channels[version], r13: channels[version]}
+    for kernel in (version, r13, r13 + "-trial"):
+        assert unit["layout"](layouts, kernel) == (version if kernel == version else r13)
+        assert unit["layout"](channels, kernel) in (version, r13)
+    refuse("thermal layout", unit["layout"], {version: ("x",), r13: ("y",)}, r13 + "-trial")
+refuse("thermal layout", unit["layout"], channels, "unknown")
+
+def irq_line(core, base):
+    return f" {base + core}:  0 1 0 0 100 0 1 0 GICv3 {279 + core} Level 27700000.npu\n"
+
+
+def fixture(data):
+    load = unit["load_file"]
+    model = load(data / "r76s-stripes.rknn", unit["MODEL_SHA"], 2 << 20)
+    assert model
+    load(data / "r76s-stripes.onnx", unit["ONNX_SHA"], 2 << 20)
+    raw = load(data / "r76s-stripes.json", unit["VECTORS_SHA"], 3 << 20)
+    refuse("SHA256", load, data / "r76s-stripes.onnx", "0" * 64, 2 << 20)
+    cases = unit["vectors"](raw, unit["ONNX_SHA"])
+    assert len(cases) == 32
+    for i, (rgb, scores, label) in enumerate(cases):
+        assert len(rgb) == 64 * 64 * 3 and len(scores) == 8 and label == i % 8
+        binary = struct.pack("<8f", *scores)
+        assert unit["compare"](binary, scores, label, i) <= 1e-7
+        refuse("wrong class", unit["compare"], binary, scores, (label + 1) % 8, i)
+        for j in range(8):
+            modified = scores[:]
+            modified[j] += 0.02
+            refuse(f"score {j}", unit["compare"], binary, modified, label, i)
+    obj = json.loads(raw)
+    obj["cases"][1]["input_sha256"] = "0" * 64
+    refuse("Bad RGB", unit["vectors"], json.dumps(obj), unit["ONNX_SHA"])
+    obj = json.loads(raw)
+    obj["cases"][2]["expected"][4] = float("nan")
+    refuse("Invalid FP32", unit["vectors"], json.dumps(obj), unit["ONNX_SHA"])
+    header = " ".join(f"CPU{k}" for k in range(8)) + "\n"
+    for offset in (37, 110):
+        assert unit["irq_counts"](header + irq_line(1, offset) + irq_line(0, offset)) == {0: 102, 1: 102}
+    refuse("Both RK3576", unit["irq_counts"], header + irq_line(1, 42))
+    refuse("Duplicate NPU", unit["irq_counts"], header + 2 * irq_line(1, 42))
+    print("PASS trusted RKNN/ONNX fixtures, 32 labels, 256 score perturbations and IRQ mapping")
+
+
+def validate_batches(row, mode, combined):
+    frames = row["verified_frames"]
+    batches = row["worker_batches"]
+    assert row["peak_residual_sync_files"] == row["residual_sync_files"] == 0
+    if mode == "wait" and combined:
+        assert row["batch_limit"] == 192
+        assert 64 * batches <= frames <= 192 * batches
+    else:
+        assert row["batch_limit"] is None and batches == 1
+
+
+def fence_checks(row):
+    # The QEMU case exercises real sync_files. Here a deterministic ioctl
+    # adapter checks rejected statuses and preservation of inherited FDs.
+    assert row["worker_batches"] > 1
+    merge = unit["merge_batch"]
+    refuse("output_sha256", merge, row.copy(), {**row, "output_sha256": "b" * 64}, 1.2)
+    a = {**row, "residual_sync_files": 3, "peak_residual_sync_files": 2}
+    b = {**row, "residual_sync_files": 4, "peak_residual_sync_files": 3}
+    merge(a, b, 1.2)
+    assert a["residual_sync_files"] == 7 and a["peak_residual_sync_files"] == 3
+    assert a["elapsed_s"] == 1.2 and a["verified_frames"] == row["verified_frames"] * 2
+    assert a["output_sha256"] == row["output_sha256"] and a["mean_api_ms"] == row["mean_api_ms"]
+
+    read = unit["residual_fences"]
+    env = read.__globals__
+    saved = {k: env[k] for k in ("sync_files", "fcntl")}
+
+    def query(fd, request, buf):
+        assert request == 0xc0383e04 and len(buf) == 56 and fd == 13
+        struct.pack_into("<iII", buf, 32, status, 0, count)
+
+    try:
+        env.update(sync_files=lambda: {11, 13}, fcntl=argparse.Namespace(ioctl=query))
+        status = count = 1
+        assert read({11}, 1) == 1
+        refuse("disappeared", read, {14}, 1)
+        refuse("Unexpected residual", read, {11}, 0)
+        for status, count in ((1, 0), (0, 1), (-110, 1)):
+            refuse("Residual sync_file status", read, {11}, 1)
+    finally:
+        env.update(saved)
+    print("PASS bounded mask 3 batches, matching results, status and sync_file accounting")
+
+
+def mock(path):
+    lib = path / "host-only.so"
+    include = repo / "work/downloads/rknn"
+    assert hashlib.sha256((include / "rknn_api.h").read_bytes()).hexdigest() == (
+        "2d4160cd868efd7b83a72587e411c16d6972da5876e067bd73665cea778ce666")
+    real = include / "librknnrt.so"
+    unit["load_file"](real, unit["RUNTIME_SHA"], 32 << 20)
+    unit["library"](real)
+    unit["library"](real, "wait")
+    compiler = ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-fPIC", "-shared",
+                "-I" + str(include), str(repo / "tests/rknn-model-abi.c")]
+    sp.run([*compiler, "-o", lib], check=True)
+    cases = []
+    for i in range(32):
+        rgb = bytearray(unit["PIXELS"])
+        rgb[i % 8] = 160 + i
+        cases.append((bytes(rgb), [n / 256 for n in rgb[:8]], i % 8))
+    sensors = {k + "-thermal": 36000 for k in ("package", "npu", "bigcore", "littlecore", "ddr", "gpu")}
+
+    def group(cores, fault="", read=lambda: sensors, delta=None, mode="sync", combined=False, sdk=lib):
+        if delta is None:
+            delta = [int(i in cores) for i in (0, 1)]
+        irq = iter([{0: 10, 1: 20}, {0: 10 + delta[0], 1: 20 + delta[1]}])
+        os.environ["R76S_TEST_CASE"] = fault
+        try:
+            return unit["group"](cores, 0.35, b"mock", cases, read, path=sdk, irq=lambda: next(irq),
+                                 freq=lambda: 800000000, pin=False, mode=mode, combined=combined)
+        finally:
+            del os.environ["R76S_TEST_CASE"]
+            assert not mp.active_children()
+
+    outputs = set()
+    for cores in ([0], [1], [0, 1]):
+        result = group(cores)
+        assert result["verified_frames"] >= len(cores) * 64
+        assert result["peak_mC"] == sensors and result["thermal_samples"] >= 3
+        for row in result["cores"]:
+            outputs.add(row["output_sha256"])
+            assert row["mask"] == 1 << row["core"]
+            assert row["verified_scores"] == row["verified_frames"] * 8
+            assert row["max_abs_error"] == 0 and row["driver"] == "no-device"
+    assert len(outputs) == 1
+    for fault, message in (("init", "rknn_init returned"), ("mask", "set_core_mask"),
+                           ("count", "tensor count"), ("layout", "RGB layout"),
+                           ("dims", "tensor size"), ("run", "rknn_run"),
+                           ("nan", "non-finite"), ("wrong", "score 5"),
+                           ("size", "output allocation"), ("release", "outputs_release"),
+                           ("drift", "Unstable repeated"), ("destroy", "rknn_destroy")):
+        refuse(message, group, [0, 1], fault)
+    refuse("No core 1", group, [0, 1], delta=[1, 0])
+    refuse("Unexpected core 0", group, [1], delta=[1, 1])
+    for values, msg in (({}, "Lost a thermal"), ({**sensors, "npu-thermal": 82000}, "thermal cutoff")):
+        stream = iter([sensors] * 3 + [values])
+        refuse(msg, group, [0, 1], "stall", lambda: next(stream))
+    print("PASS ABI sizes, SDK symbol resolution, mock workers, allocation, errors, heat, IRQ loss and cleanup")
+
+
+    legacy = path / "old-sdk.so"
+    sp.run([*compiler, "-DR76S_TEST_NO_WAIT", "-o", legacy], check=True)
+    unit["library"](legacy, "sync")
+    refuse("missing rknn_wait", unit["library"], legacy, "wait")
+
+    for mode in ("sync", "wait"):
+        for cores, combined in (([0], False), ([1], False), ([0, 1], False), ([0, 1], True)):
+            result = group(cores, mode=mode, combined=combined)
+            assert result["mode"] == mode
+            assert result["masks"] == ([3] if combined else [1 << k for k in cores])
+            for row in result["cores"]:
+                validate_batches(row, mode, combined)
+                count = row["verified_frames"]
+                assert count >= 64 and row["verified_scores"] == count * 8
+                assert row["output_sha256"] in outputs
+                assert row["physical_cores"] == (cores if combined else [row["core"]])
+                assert row["wait_calls"] == row["matched_frame_ids"] == (count if mode == "wait" else 0)
+                assert row["init_flags"] == (128 if mode == "wait" else 0)
+    noid = group([0, 1], "no-id", mode="wait", combined=True)["cores"][0]
+    fence_checks(noid)
+    assert noid["matched_frame_ids"] == 0 and noid["wait_calls"] >= 64
+    for fault, message in (("old-init", "rejected output fence"), ("old-mask", "rejected mask 3"),
+                           ("wait", "rknn_wait returned -1"), ("wait-timeout", "rknn_wait returned -2"),
+                           ("bad-id", "frame ID mismatch"), ("get", "outputs_get"),
+                           ("size", "output allocation"), ("wrong", "score 5"),
+                           ("nan", "non-finite"), ("drift", "Unstable repeated"),
+                           ("release", "outputs_release"), ("destroy", "rknn_destroy"),
+                           ("both-errors", "score 5"), ("both-errors", "outputs_release returned -9")):
+        refuse(message, group, [0, 1], fault, mode="wait", combined=True)
+    for delta, message in (([1, 0], "No core 1"), ([0, 1], "No core 0")):
+        refuse(message, group, [0, 1], mode="wait", combined=True, delta=delta)
+    stream = iter([sensors] * 3 + [{**sensors, "npu-thermal": 82000}])
+    refuse("thermal cutoff", group, [0, 1], "wait-stall", read=lambda: next(stream),
+           mode="wait", combined=True)
+    print("PASS masks 1, 2, 3 and dual workers, same-frame waits, IDs, legacy SDK and cleanup errors")
+    report_checks(path, lib, legacy, cases, sensors, group)
+
+
+def report_checks(path, lib, legacy, cases, sensors, worker_group):
+    # Only this test process receives fake hardware adapters. The installed
+    # checker has no substitution option or pass-through path for a missing board.
+    payload = {"schema": 1, "labels": unit["LABELS"], "onnx_sha256": unit["ONNX_SHA"], "cases": []}
+    for rgb, scores, label in cases:
+        payload["cases"].append(dict(rgb=base64.b64encode(zlib.compress(rgb)).decode("ascii"),
+                                     input_sha256=unit["sha"](rgb), expected=scores, **{"class": label}))
+    raw = json.dumps(payload).encode()
+    (path / "r76s-stripes.rknn").write_bytes(b"mock")
+    (path / "r76s-stripes.json").write_bytes(raw)
+    validator = unit["validate"]
+    runtime = validator.__globals__
+    saved = {key: runtime[key] for key in ("RT", "RUNTIME_SHA", "board", "temperatures", "group")}
+
+    def run(name, fault="", only="all", issue=None, status="failed", sdk=lib):
+        destination = path / (name + ".json")
+        args = argparse.Namespace(data=path, out=destination, mode="both", only=only, seconds=1,
+                                  dual_seconds=1, vectors_sha256=unit["sha"](raw),
+                                  model_sha256=unit["sha"](b"mock"), onnx_sha256=unit["ONNX_SHA"])
+
+        def adapted(cores, seconds, model, vectors, read, mode, combined):
+            assert model == b"mock" and vectors == cases and read() == sensors
+            return worker_group(cores, fault, mode=mode, combined=combined, sdk=sdk)
+
+        runtime.update(RT=sdk, RUNTIME_SHA="0" * 64 if fault == "build" else unit["sha"](sdk.read_bytes()),
+                       board=lambda: "test-only", temperatures=lambda: lambda: sensors, group=adapted)
+        with contextlib.redirect_stdout(io.StringIO()):
+            if issue:
+                refuse(issue, validator, args)
+            else:
+                validator(args)
+        obj = json.loads(destination.read_text())
+        assert obj["schema"] == 2 and obj["passed"] == (issue is None)
+        if issue:
+            assert obj["status"] == status and issue in obj["failure"], obj
+        else:
+            assert obj["status"] == "passed" and obj["stage"] == "complete"
+            assert len(obj["groups"]) == 8
+            for mode in ("", "_wait"):
+                assert obj["groups"]["dual" + mode]["masks"] == [1, 2]
+                assert obj["groups"]["combined" + mode]["masks"] == [3]
+                assert obj["dual_vs_best_single" + mode] > 0
+                assert obj["combined_vs_best_single" + mode] > 0
+        return obj
+
+    try:
+        run("complete")
+        old = run("legacy", only="core0", sdk=legacy, issue="missing rknn_wait", status="unsupported")
+        assert set(old["groups"]) == {"core0"} and old["stage"] == "core0_wait"
+        assert run("old-mask", "old-mask", "combined", "rejected mask 3",
+                   "unsupported")["stage"] == "combined"
+        assert run("unknown-build", "build", "combined", "Unsupported RKNN Runtime",
+                   "unsupported")["stage"] == "runtime"
+        assert run("wait-error", "wait", "combined", "rknn_wait returned")["stage"] == "combined_wait"
+        assert run("wrong", "both-errors", "combined", "score 5")["stage"] == "combined"
+        run("different-wait", "wait-drift", "combined", "Output digests differ")
+        run("different-mask", "combined-drift", "all", "Output digests differ")
+    finally:
+        runtime.update(saved)
+    print("PASS eight-group reports, unsupported SDK, preserved score errors and cross-mode digest checks")
+
+
+def cpu_reference(path, root, data, dev):
+    """Use the edition's actual ONNX Runtime as a host-only numerical test."""
+    target = root / "usr/lib/aarch64-linux-gnu"
+    runtime = target / "libonnxruntime.so.1.21"
+    assert runtime.resolve(strict=True).is_relative_to(root.resolve())
+    path.mkdir()
+    headers = path / "headers"
+    sp.run(["dpkg-deb", "-x", dev, headers], check=True)
+    lib = path / "cpu-only.so"
+    sp.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-shared", "-fPIC",
+            "-DR76S_TEST_CPU_MODEL", "-I" + str(repo / "work/downloads/rknn"),
+            "-I" + str(headers / "usr/include/onnxruntime"), repo / "tests/rknn-model-abi.c",
+            repo / "tests/rknn-model-ort.c", "-L" + str(target),
+            "-Wl,--disable-new-dtags,-rpath," + str(target), "-l:libonnxruntime.so.1.21", "-o", lib],
+           check=True)
+    linked = sp.check_output(["ldd", lib], text=True)
+    assert "not found" not in linked and "=> " + str(runtime) + " " in linked
+    model = unit["load_file"](data / "r76s-stripes.onnx", unit["ONNX_SHA"], 2 << 20)
+    cases = unit["vectors"]((data / "r76s-stripes.json").read_bytes(), unit["ONNX_SHA"])
+    expected = unit["sha"](b"".join(struct.pack("<8f", *scores) for _, scores, _ in cases))
+    sensors = {k + "-thermal": 36000 for k in ("package", "npu", "bigcore", "littlecore", "ddr", "gpu")}
+    frames = 0
+    error = 0
+    for mode in ("sync", "wait"):
+        for cores, combined in (([0], False), ([1], False), ([0, 1], False), ([0, 1], True)):
+            irq = iter([{0: 0, 1: 0}, {i: int(i in cores) for i in (0, 1)}])
+            result = unit["group"](cores, 0.8, model, cases, lambda: sensors, path=lib,
+                                   irq=lambda: next(irq), freq=lambda: None, pin=False,
+                                   mode=mode, combined=combined)
+            for row in result["cores"]:
+                assert row["verified_frames"] == row["labelled_correct"] >= 2 * len(cases)
+                validate_batches(row, mode, combined)
+                assert row["output_sha256"] == expected
+                frames += row["verified_frames"]
+                error = max(error, row["max_abs_error"])
+    batches = result["cores"][0]["worker_batches"]
+    assert not mp.active_children()
+    print("PASS CPU-only eight groups", root.name, "ONNX Runtime", unit["sha"](runtime.read_bytes()),
+          "frames", frames, "mask 3 wait batches", batches, "max error", error, "scores", expected)
+
+
+def installed(data, root, raw=None):
+    samples = "/usr/share/r76s/samples/"
+    files = {"/usr/local/sbin/r76s-rknn-model-check": script,
+             "/usr/local/lib/librknnrt.so": repo / "work/downloads/rknn/librknnrt.so",
+             samples + "r76s-stripes.sha256": data / "SHA256SUMS"}
+    for kind in ("json", "rknn", "onnx"):
+        name = "r76s-stripes." + kind
+        files[samples + name] = data / name
+    assert (root / "usr/local/sbin/r76s-monitor").is_file()
+    for target, origin in files.items():
+        expected = origin.read_bytes()
+        assert (root / target.lstrip("/")).read_bytes() == expected, target
+        if raw is not None:
+            found = sp.check_output(["debugfs", "-R", "cat " + target, str(raw)], stderr=sp.DEVNULL)
+            assert found == expected, (raw, target)
+    cmd = ["chroot", root, "/usr/bin/python3", "-IB", "/usr/local/sbin/r76s-rknn-model-check", "--help"]
+    helptext = sp.check_output(cmd)
+    for argument in (b"--dual-seconds", b"combined", b"--mode", b"wait"):
+        assert argument in helptext, argument
+    print("PASS RKNN application, reference data and runtime in", root, "raw image", bool(raw))
+
+
+def main():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, default=repo / "build/rknn-model")
+    parser.add_argument("--installed", action="store_true", help="Also compare both staged and ext4 images")
+    parser.add_argument("--vectors-only", action="store_true")
+    parser.add_argument("--cpu-root", action="append", type=Path, default=[],
+                        help="Optional staged edition root with ONNX Runtime for CPU-only model execution")
+    parser.add_argument("--ort-dev", type=Path, help="Built libonnxruntime-dev package for --cpu-root")
+    args = parser.parse_args()
+    if args.cpu_root and args.vectors_only:
+        parser.error("--cpu-root requires the ABI tests")
+    fixture(args.data)
+    if args.installed:
+        for edition in ("pve", "debian"):
+            root = Path("/build/images") / (edition + "-root")
+            installed(args.data, root, root.with_suffix(".ext4"))
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        target = tmp / "report.json"
+        target.write_bytes(b"existing")
+        p = sp.run([script, "--data", args.data, "--out", target], capture_output=True)
+        assert p.returncode != 0 and b"new report path" in p.stderr and target.read_bytes() == b"existing"
+        if not args.vectors_only:
+            mock(tmp)
+            if args.cpu_root:
+                packages = list(Path("/build/r13-onnx/stage").glob("libonnxruntime-dev_*_arm64.deb"))
+                if not args.ort_dev and len(packages) != 1:
+                    parser.error("Specify one matching --ort-dev package")
+                for index, root in enumerate(args.cpu_root):
+                    cpu_reference(tmp / ("cpu-" + str(index)), root.resolve(), args.data,
+                                  args.ort_dev or packages[0])
+    print("PASS host tests only. This provides no board inference or performance result.")
+
+
+if __name__ == "__main__":
+    main()

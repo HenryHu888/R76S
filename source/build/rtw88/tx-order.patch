@@ -1,0 +1,54 @@
+--- a/sdio.c
++++ b/sdio.c
+@@ -632,8 +632,11 @@
+ 	return 0;
+ }
+ 
++static void rtw_sdio_indicate_tx_status(struct rtw_dev *rtwdev,
++					struct sk_buff *skb);
++
+ static int rtw_sdio_write_port(struct rtw_dev *rtwdev, struct sk_buff *skb,
+-			       enum rtw_tx_queue_type queue)
++			       enum rtw_tx_queue_type queue, bool queued)
+ {
+ 	struct rtw_sdio *rtwsdio = (struct rtw_sdio *)rtwdev->priv;
+ 	size_t pad_size;
+@@ -673,6 +676,14 @@
+ 		sdio_claim_host(rtwsdio->sdio_func);
+ 
+ 	ret = sdio_memcpy_toio(rtwsdio->sdio_func, txaddr, skb->data, txsize);
++
++	/*
++	 * The SDIO IRQ thread can receive CCX status as soon as the host is
++	 * released. Publish the successful queued skb before that thread may
++	 * dequeue its report. Synchronous firmware writes keep ownership.
++	 */
++	if (!ret && queued)
++		rtw_sdio_indicate_tx_status(rtwdev, skb);
+ 
+ 	if (bus_claim)
+ 		sdio_release_host(rtwsdio->sdio_func);
+@@ -893,7 +904,7 @@
+ 
+ 	rtw_sdio_tx_skb_prepare(rtwdev, pkt_info, skb, queue);
+ 
+-	ret = rtw_sdio_write_port(rtwdev, skb, queue);
++	ret = rtw_sdio_write_port(rtwdev, skb, queue, false);
+ 	dev_kfree_skb_any(skb);
+ 
+ 	return ret;
+@@ -1242,13 +1253,11 @@
+ 	if (!skb)
+ 		return;
+ 
+-	ret = rtw_sdio_write_port(rtwdev, skb, queue);
++	ret = rtw_sdio_write_port(rtwdev, skb, queue, true);
+ 	if (ret) {
+ 		skb_queue_head(&rtwsdio->tx_queue[queue], skb);
+ 		return;
+ 	}
+-
+-	rtw_sdio_indicate_tx_status(rtwdev, skb);
+ }
+ 
+ static void rtw_sdio_tx_handler(struct work_struct *work)

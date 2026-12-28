@@ -1,0 +1,74 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/repo/scripts:$PATH
+cd /build
+exec 9>/build/.pipeline.lock
+flock -n 9 || exit 1
+install -d logs
+do_step() {
+    local log label
+    label=$(basename "$1")${2:+-$2}${3:+-$3}
+    log=/build/logs/${label//\//_}.log
+    echo "[$(date -u -Iseconds)] $*"
+    if ! "$@" >"$log" 2>&1; then tail -n 50 "$log"; return 1; fi
+    tail -n 3 "$log"
+}
+action=${1:-all}
+case "$action" in
+    all|os|kernels|images|check) ;;
+    *) echo 'Usage: scripts/build [all|os|kernels|images|check]' >&2; exit 2 ;;
+esac
+export TMPDIR=/tmp
+do_step /repo/tests/quality
+for test in /repo/release/installer/test*.py /repo/release/audit-tests/test-public.py; do
+    do_step python3 -IB "$test"
+done
+if [[ $action == check ]]; then exit 0; fi
+do_step prepare
+if [[ $action == all || $action == os ]]; then
+    do_step base-packages
+    do_step onnx-build
+    do_step gpu-verify-build
+    do_step memory-verify-build
+    do_step cpu-verify-build
+    do_step vdec-build
+    do_step media-tools
+    do_step libqb
+    do_step ct-runtime
+    for e in pve debian; do
+        do_step edition-packages "$e"
+        do_step graphics "$e"
+        do_step video "$e"
+    done
+    do_step libvirt
+    do_step desktop
+    do_step template
+fi
+if [[ $action == all || $action == kernels ]]; then
+    do_step bootloader
+    for k in lts bsp; do
+        do_step kernel-prep "$k"
+        do_step kernel-make "$k"
+        do_step kernel-install "$k"
+        do_step external-modules "$k"
+        do_step /repo/tests/modules "$k"
+        for e in pve debian; do do_step /repo/scripts/zfs "$k" "$e"; done
+    done
+fi
+if [[ $action == all || $action == images ]]; then
+    test ! -e /output/R13-RC7.1 || { echo 'Output exists. Select a clean destination.' >&2; exit 1; }
+    for e in pve debian; do
+        do_step stage-root "$e"
+        do_step stage-boot "$e"
+    done
+    base=$(/repo/release/clone.sh /build)
+    echo "Staging images under $base"
+    for e in pve debian; do
+        do_step /repo/release/stage.sh "$base" "$e" /repo/work/downloads/model-zoo/librknnrt.so
+        do_step /repo/release/make-image.sh "$base" "$e"
+        do_step /repo/release/compress.sh "$base" "$e"
+        do_step /repo/release/installer/build.sh "$base" "$e"
+    done
+    python3 -IB /repo/release/publish.py "$base" /output/R13-RC7.1
+    python3 -IB /repo/scripts/verify-release --directory /output/R13-RC7.1 both
+fi

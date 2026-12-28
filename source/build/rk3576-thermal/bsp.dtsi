@@ -1,0 +1,80 @@
+
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * RK3576. Leave all vendor trips, coefficients, calibrations and the shared
+ * little-core map untouched. Provide a separate ceiling request from each
+ * hot block, using the thresholds in the Cooluc-based system.
+ */
+&bigcore_thermal {
+	trips {
+		r76s_big_alert: bigcore-alert {
+			temperature = <85000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&r76s_big_alert>;
+			cooling-device = <&cpu_b0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&npu_thermal {
+	trips {
+		r76s_npu_alert: npu-alert {
+			temperature = <85000>;
+			hysteresis = <5000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&r76s_npu_alert>;
+			cooling-device = <&rknpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+/* Channel 5 is the BSP GPU/PVTM sensor. */
+&gpu_thermal {
+	trips {
+		r76s_gpu_alert: gpu-alert {
+			temperature = <85000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&r76s_gpu_alert>;
+			cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+/*
+ * Channel 3 is identified as the GPU by RK3576 TRM v1.2 Table 19-1
+ * and the upstream DT. Also cap GPU load on this sensor. Do not alter
+ * the BSP's zone names, PVTM inputs, DMC or DRAM timing.
+ */
+&ddr_thermal {
+	trips {
+		r76s_gpu_guard: gpu-guard {
+			temperature = <85000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&r76s_gpu_guard>;
+			cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};

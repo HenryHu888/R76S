@@ -1,0 +1,97 @@
+#!/usr/bin/python3
+"""Check the live RK3576 trip points and cooling-device assignments. Read only."""
+import argparse
+import json
+from pathlib import Path
+import re
+import runpy
+
+monitor=runpy.run_path(str(Path(__file__).resolve().with_name("r76s-monitor")))
+read=monitor["read"]
+numeric=monitor["numeric"]
+systems=monitor["CHANNELS"]
+
+def kind(name):
+    if re.fullmatch(r"cpufreq-cpu[0-3]",name):
+        return "little"
+    if re.fullmatch(r"cpufreq-cpu[4-7]",name):
+        return "big"
+    return {"devfreq-27800000.gpu":"gpu","devfreq-27700000.npu":"npu"}.get(name,"other")
+
+def target_map(profile):
+    if profile=="bsp":
+        return {1:["big"],2:["big","gpu","little"],3:["gpu"],4:["npu"],5:["gpu"]}
+    if profile not in ("open","turbo","stock"):
+        raise ValueError("unknown boot profile")
+    targets={1:["big"],2:["little"],3:["gpu"]}
+    if profile=="turbo":
+        targets[4]=["npu"]
+    return targets
+
+def snapshot(zones,kernel,profile):
+    if kernel not in systems or (profile=="bsp")!=("little-core" in systems[kernel]):
+        raise ValueError("kernel and profile mismatch")
+    targets=target_map(profile)
+    temps=monitor["temperatures"](zones,kernel)
+    byname={read(p/"type"):p for p in zones.glob("thermal_zone[0-9]*")}
+    channels=[]
+    for i,(name,temp) in enumerate(temps.items()):
+        p=byname[name]
+        hysteresis=5000 if i==4 else 2000
+        critical_hyst=2000 if profile=="bsp" else 0
+        threshold=[]
+        for f in sorted(p.glob("trip_point_*_type")):
+            trip=f.name.removesuffix("_type")
+            threshold.append((read(f),numeric(p/(trip+"_temp")),numeric(p/(trip+"_hyst"))))
+        expected=[("critical",115000,critical_hyst)]
+        if i in targets:expected.append(("passive",85000,hysteresis))
+        if profile=="bsp" and i==2:expected.append(("passive",75000,2000))
+        policy=read(p/"policy")
+        active=read(p/"mode")=="enabled"
+        trips_ok=sorted(threshold,key=str)==sorted(expected,key=str)
+        controls=[]
+        for link in sorted(p.glob("cdev[0-9]*")):
+            if not re.fullmatch("cdev[0-9]+",link.name):
+                continue
+            device=kind(read(link/"type"))
+            index=numeric(p/(link.name+"_trip_point"),0,127)
+            cur=numeric(link/"cur_state",0,1000)
+            top=numeric(link/"max_state",1,1000)
+            point=p/("trip_point_"+str(index))
+            valid=(link.is_symlink() and index is not None and read(Path(str(point)+"_type"))=="passive"
+                   and numeric(Path(str(point)+"_temp"))==85000 and numeric(Path(str(point)+"_hyst"))==hysteresis
+                   and cur is not None and top is not None and cur<=top)
+            controls.append(dict(target=device,state=cur,max_state=top,link_ok=valid))
+        actual=sorted(c["target"] for c in controls)
+        needed=targets.get(i,[])
+        ok=active and policy=="step_wise" and trips_ok and actual==needed and all(c["link_ok"] for c in controls)
+        channels.append(dict(channel=i,zone=name,temp_mC=temp,active=active,step_wise=policy=="step_wise",
+                             trips_ok=trips_ok,controls=controls,expected=needed,ok=ok))
+    return dict(profile=profile,kernel=kernel,channels=channels,ok=all(c["ok"] for c in channels))
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--json",action="store_true")
+    a=p.parse_args()
+    ids=read(Path("/proc/device-tree/compatible")).split("\0")
+    if not ("rockchip,rk3576" in ids and set(ids)&{"friendlyelec,nanopi-r76s","friendlyarm,nanopi-r76s"}):
+        raise SystemExit("R76S required")
+    match=re.search(r"(?:^|\s)r76s\.profile=(\w+)(?:\s|$)",read(Path("/proc/cmdline")))
+    try:
+        d=snapshot(Path("/sys/class/thermal"),read(Path("/proc/sys/kernel/osrelease")),match[1] if match else "")
+    except (KeyError,ValueError,OSError) as e:
+        raise SystemExit("Thermal data missing or invalid: "+str(e))
+    if a.json:
+        print(json.dumps(d,sort_keys=True))
+    else:
+        for c in d["channels"]:
+            marks=" ".join(f"{x['target']}={x['state']}/{x['max_state']}"+("" if x["link_ok"] else "!")
+                           for x in c["controls"]) or "-"
+            result="OK" if c["ok"] else "FAIL"
+            print(f"{c['channel']} {c['zone']} {c['temp_mC']/1000:.1f} C {marks} {result}")
+            if not c["ok"]:
+                print("  expected",c["expected"],"active",c["active"],"step_wise",c["step_wise"],"trips",c["trips_ok"])
+        print("Cooling state 0 is unrestricted. A shared device can be limited by another channel.")
+    return int(not d["ok"])
+if __name__=="__main__":
+    raise SystemExit(main())

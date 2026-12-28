@@ -1,0 +1,11 @@
+[Unit]
+Description=Reboot an unconfirmed R76S trial through firmware
+DefaultDependencies=no
+ConditionKernelCommandLine=r76s.trial
+ConditionPathExists=!/run/r76s-trial-ok
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl --no-block reboot

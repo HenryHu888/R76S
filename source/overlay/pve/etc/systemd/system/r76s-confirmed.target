@@ -1,0 +1,6 @@
+[Unit]
+Description=Start the normal guest service once after profile acceptance
+ConditionKernelCommandLine=r76s.trial
+ConditionPathExists=/run/r76s-trial-ok
+Wants=pve-guests.service
+After=pve-guests.service

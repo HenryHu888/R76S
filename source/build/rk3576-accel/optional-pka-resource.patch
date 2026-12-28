@@ -1,0 +1,23 @@
+--- a/rk_crypto_core.c
++++ b/rk_crypto_core.c
+@@ -797,11 +797,17 @@ static int rk_crypto_probe(struct platform_device *pdev)
+ 		goto err_crypto;
+ 	}
+ 
+-	/* get pka base, if pka reg not set, pka reg = crypto + pka offset */
++	/* Only an absent second resource selects the shared register window. */
+ 	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+-	rk_dev->pka_reg = devm_ioremap_resource(dev, res);
+-	if (IS_ERR(rk_dev->pka_reg))
++	if (res) {
++		rk_dev->pka_reg = devm_ioremap_resource(dev, res);
++		if (IS_ERR(rk_dev->pka_reg)) {
++			err = PTR_ERR(rk_dev->pka_reg);
++			goto err_crypto;
++		}
++	} else {
+ 		rk_dev->pka_reg = rk_dev->reg + soc_data->default_pka_offset;
++	}
+ 
+ 	rk_dev->clks_num = devm_clk_bulk_get_all(dev, &rk_dev->clk_bulks);
+ 	if (rk_dev->clks_num < 0) {

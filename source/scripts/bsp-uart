@@ -1,0 +1,21 @@
+#!/usr/bin/python3
+"""Enable period-driven Rockchip RX on the vendor 6.12 kernel. Refuse source drift."""
+from pathlib import Path
+from hashlib import sha256
+import subprocess
+
+def digest(p):
+    return sha256(p.read_bytes()).hexdigest()
+
+source=Path("drivers/tty/serial/8250/8250_dma.c")
+patch=Path("/repo/build/bsp-uart/uart.patch")
+old="46d8623de8b1ce7e5d4407f87ef0f8c4eaef963a3c9dfb6e8f28702e6458ff53"
+new="4d7b3386e112b6f8034ca975fdec6fab547843b9e07622dac4c108ed50ae466c"
+if digest(patch)!="94d30a3f22874902fb2e35fd35c17627f1e97604474e343404b3b3868395ea13":
+    raise SystemExit("Unexpected BSP UART patch")
+if digest(source)==old:
+    subprocess.run(["git","apply","--check",patch],check=True)
+    subprocess.run(["git","apply",patch],check=True)
+if digest(source)!=new:
+    raise SystemExit("Unrecognized BSP 8250 DMA source")
+print("PASS R76S BSP UART cyclic RX, bounded status polling, DMA unwind",new)

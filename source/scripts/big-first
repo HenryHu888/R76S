@@ -1,0 +1,30 @@
+#!/usr/bin/python3
+"""Apply a source-locked, board-specific CFS destination preference."""
+from hashlib import sha256
+from pathlib import Path
+import sys
+repo=Path(__file__).resolve().parents[1]
+kernel=Path('kernel/sched/fair.c')
+expected={
+    "lts":"0192273d22900277d2b6308d527b10c33ca92eba321e368eed5d2dbc7e9a9f3d",
+    "bsp":"865c6f6c932a2235ca37c41747ab7d908c8f701bae30bac32162b50b9df1adc3",
+}[sys.argv[1]]
+current=kernel.read_text()
+inc='#include "r76s-idle-big.h"\n\n'
+begin='/*\n * select_task_rq_fair: Select target runqueue'
+end='\nstatic void migrate_task_rq_fair('
+before,block=current.split(begin)
+block,after=block.split(end,1)
+old='return new_cpu;'
+new='return r76s_idle_big(p, prev_cpu, new_cpu);'
+clean=before.removesuffix(inc)+begin+block.replace(new,old)+end+after
+if sha256(clean.encode()).hexdigest()!=expected or block.replace(new,old).count(old)!=2:
+    raise SystemExit('unsupported fair.c, check wake/fork/exec control flow first')
+want=before.removesuffix(inc)+inc+begin+block.replace(old,new)+end+after
+if want!=current:
+    kernel.write_text(want)
+h=kernel.with_name('r76s-idle-big.h')
+value=(repo/'build/r76s-sched/idle-big.h').read_bytes()
+if not h.exists() or value!=h.read_bytes():
+    h.write_bytes(value)
+print('R76S',sys.argv[1],'fair idle A72 preference',sha256(value).hexdigest())

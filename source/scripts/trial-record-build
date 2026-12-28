@@ -1,0 +1,11 @@
+#!/bin/bash
+set -euo pipefail
+cd /repo
+target=${1:?path to arm64 executable}
+[[ $(dpkg --print-architecture) == arm64 && $target == /build/*/trial-record ]]
+install -d "${target%/*}"
+gcc -std=gnu11 -Wall -Wextra -Werror -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=3 \
+    -fPIE -pie -Wl,-z,relro,-z,now -s -march=armv8-a -mtune=cortex-a72.cortex-a53 \
+    -o "$target" build/r76s-trial/record.c
+chmod 755 "$target"
+sha256sum "$target"

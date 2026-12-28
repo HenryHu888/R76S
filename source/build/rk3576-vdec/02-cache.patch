@@ -1,0 +1,110 @@
+Subject: [PATCH 2/3] media: rkvdec: set RK3576 reference cache and read limit
+
+Adapt the cache region handling in gregordinary/patches 22821f8eeb92,
+rk3576/kernel/104, to the Cooluc per-core driver. Program only bank zero
+as in the RK3576-specific MPP code in both local kernel trees. Refresh
+the configuration and invalidate the cache before each frame.
+
+diff --git a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-h264.c b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-h264.c
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-h264.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-h264.c
+@@ -514,6 +514,7 @@
+ 	rkvdec_run_postamble(ctx, &run.base);
+ 
+ 	timeout_threshold = h264_ctx->regs.common.reg013_core_timeout_threshold;
++	rkvdec_vdpu383_prepare_cache(core);
+ 	rkvdec_schedule_watchdog(core, timeout_threshold);
+ 
+ 	/* Start decoding! */
+diff --git a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-hevc.c b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-hevc.c
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-hevc.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-hevc.c
+@@ -624,6 +624,7 @@
+ 	rkvdec_run_postamble(ctx, &run.base);
+ 
+ 	timeout_threshold = hevc_ctx->regs.common.reg013_core_timeout_threshold;
++	rkvdec_vdpu383_prepare_cache(core);
+ 	rkvdec_schedule_watchdog(core, timeout_threshold);
+ 
+ 	/* Start decoding! */
+diff --git a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-regs.h b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-regs.h
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-regs.h
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-regs.h
+@@ -43,6 +43,14 @@
+ #define VDPU383_STA_INT_SOFTRESET_RDY	(BIT(10) | BIT(11))
+ #define VDPU383_STA_INT_ALL		0x3ff
+ #define VDPU383_WM16_CLEAR_ALL		0xffff0000
++
++/* Addresses are relative to the optional DT "cache" resource. */
++#define VDPU383_CACHE_CLEAR		0x10
++#define VDPU383_CACHE_MAX_READS		0x18
++#define VDPU383_CACHE_CONFIG		0x1c
++#define VDPU383_CACHE_CACHEABLE		BIT(0)
++#define VDPU383_CACHE_READ_ALLOCATE	BIT(1)
++#define VDPU383_CACHE_LINE_64		BIT(4)
+ 
+ struct vdpu383_regs_common {
+ 	u32 reg008_dec_mode;
+diff --git a/drivers/media/platform/rockchip/rkvdec/rkvdec.c b/drivers/media/platform/rockchip/rkvdec/rkvdec.c
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec.c
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec.c
+@@ -1828,6 +1828,22 @@
+ 	0x00, 0x00, 0x00, 0x00,
+ };
+ 
++/*
++ * As in the RK3576 BSP's rkvdec_vdpu383_run(), set bank 0 and bound the
++ * outstanding reads. The per-frame clear is needed when a DPB slot is
++ * reused. Restore all three words here, including after a decoder reset.
++ */
++void rkvdec_vdpu383_prepare_cache(struct rkvdec_core *core)
++{
++	if (!core->cache)
++		return;
++
++	writel(VDPU383_CACHE_CACHEABLE | VDPU383_CACHE_READ_ALLOCATE |
++	       VDPU383_CACHE_LINE_64, core->cache + VDPU383_CACHE_CONFIG);
++	writel(1, core->cache + VDPU383_CACHE_CLEAR);
++	writel(0x1c, core->cache + VDPU383_CACHE_MAX_READS);
++}
++
+ static int vdpu383_warmup_init(struct rkvdec_core *core)
+ {
+ 	dma_addr_t iova;
+@@ -2048,6 +2064,17 @@
+ 	}
+ 
+ 	if (rkvdec->variant->quirks & RKVDEC_QUIRK_VDPU383_WARMUP) {
++		struct resource *res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cache");
++
++		/* Older device trees may omit the reference cache window. */
++		if (res) {
++			if (resource_size(res) < VDPU383_CACHE_CONFIG + sizeof(u32))
++				return dev_err_probe(core->dev, -EINVAL, "short VDPU383 cache window\n");
++			core->cache = devm_ioremap_resource(core->dev, res);
++			if (IS_ERR(core->cache))
++				return PTR_ERR(core->cache);
++		}
++
+ 		core->irq = irq;
+ 		ret = vdpu383_warmup_init(core);
+ 		if (ret)
+diff --git a/drivers/media/platform/rockchip/rkvdec/rkvdec.h b/drivers/media/platform/rockchip/rkvdec/rkvdec.h
+--- a/drivers/media/platform/rockchip/rkvdec/rkvdec.h
++++ b/drivers/media/platform/rockchip/rkvdec/rkvdec.h
+@@ -134,6 +134,7 @@
+ 	struct clk *axi_clk;
+ 	void __iomem *regs;
+ 	void __iomem *link;
++	void __iomem *cache;
+ 	/* RK3576 has to finish a private IDR before the first client job. */
+ 	int irq;
+ 	void *warmup_cpu;
+@@ -211,6 +212,7 @@
+ extern const struct rkvdec_coded_fmt_ops rkvdec_vdpu381_hevc_fmt_ops;
+ 
+ /* VDPU383 ops */
++void rkvdec_vdpu383_prepare_cache(struct rkvdec_core *core);
+ extern const struct rkvdec_coded_fmt_ops rkvdec_vdpu383_h264_fmt_ops;
+ extern const struct rkvdec_coded_fmt_ops rkvdec_vdpu383_hevc_fmt_ops;
+ 

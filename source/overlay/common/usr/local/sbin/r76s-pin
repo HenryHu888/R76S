@@ -1,0 +1,180 @@
+#!/usr/bin/python3
+"""R76S CPU placement and validated IRQ policy. Default action is read-only."""
+import argparse
+import os
+from pathlib import Path
+import re
+import sys
+
+# Global GIC IDs from both R76S DT series. No IPI, timer, PMU, watchdog,
+# thermal, live console or PCI child IRQ is a user-space affinity target.
+DEVICES = {
+    279: ('npu0',r'2770|npu|rocket'), 280: ('npu1',r'2770|npu|rocket'),
+    283: ('sd',r'mmc|2a310000'), 284: ('wifi',r'mmc|2a320000'),
+    285: ('emmc',r'mmc|2a330000|sdhci'), 293: ('usb3',r'xhci|dwc3|23000000'),
+    340: ('decoder',r'27b00100|vdec|video-codec'), 342: ('encoder',r'27a00000|venc'),
+    360: ('rga0',r'27920000|rga'), 361: ('rga1',r'27930000|rga'),
+    362: ('jpeg',r'27910800|jpege'), 363: ('jpeg',r'27910000|jpegd'),
+    379: ('gpu',r'gpu|panfrost|mali|27800000'),380: ('gpu',r'gpu|panfrost|mali|27800000'),
+    381: ('gpu',r'gpu|panfrost|mali|27800000'),
+    419: ('encoder1',r'27a10000|venc')
+}
+PORTS=('lan','wan')
+ROLES={name for name,_ in DEVICES.values()}|set(PORTS)
+ROOT=Path('/')
+
+def need(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+def text(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ''
+
+def cpus(value):
+    """Strict 0..7 subset notation. No accepting prefixes or inverted ranges."""
+    result=set()
+    for elem in value.split(','):
+        need(re.fullmatch(r'[0-7](-[0-7])?',elem), 'expected a CPU list within 0-7')
+        lo,hi=int(elem[0]),int(elem[-1])
+        part=set(range(lo,hi+1))
+        need(part and not part&result, 'empty, reversed or overlapping CPU list')
+        result.update(part)
+    return result
+
+def fmt(values):
+    return ','.join(str(v) for v in sorted(values))
+
+def board(root):
+    cpu=root/'sys/devices/system/cpu'
+    compatible=set(text(root/'sys/firmware/devicetree/base/compatible').split('\0'))
+    need('rockchip,rk3576' in compatible and
+         {'friendlyarm,nanopi-r76s','friendlyelec,nanopi-r76s'}&compatible,'R76S only')
+    for c in range(8):
+        kind='arm,cortex-a53' if c<4 else 'arm,cortex-a72'
+        compatible_cpu=text(cpu/f'cpu{c}/of_node/compatible')
+        if not compatible_cpu:
+            mpidr=c if c<4 else 0x100+c-4
+            compatible_cpu=text(root/f'sys/firmware/devicetree/base/cpus/cpu@{mpidr:x}/compatible')
+        need(kind in compatible_cpu.split('\0'),f'unexpected CPU{c} type')
+    return cpu
+
+def settings(data):
+    fields={}
+    for line in data.splitlines():
+        line=line.split('#',1)[0].strip()
+        if not line:
+            continue
+        key,sep,value=line.partition('=')
+        need(sep and key not in fields and key in ROLES|{'enabled','reserved'},'bad IRQ setting '+key)
+        fields[key]=value
+    need(fields.keys()==ROLES|{'enabled','reserved'},'incomplete IRQ configuration')
+    setting=fields.pop('enabled')
+    need(setting in ('0','1'),'enabled must be 0 or 1')
+    enabled=setting=='1'
+    reserved=fields.pop('reserved')
+    need(all(v in ('4','5','6','7') for v in fields.values()),'IRQ targets must be A72 CPUs 4-7')
+    need(fields['lan']!=fields['wan'],'LAN and WAN must use distinct MSI parents')
+    return enabled,cpus(reserved) if reserved else set(),{n:int(v) for n,v in fields.items()}
+
+def policy(root=ROOT):
+    cpu=board(root)
+    enabled,reserved,wanted=settings((root/'etc/r76s/irq.conf').read_text())
+    online=cpus((cpu/'online').read_text().strip())
+    isolated=text(cpu/'isolated')
+    if isolated:
+        reserved|=cpus(isolated)
+    active=sorted(online-reserved)
+    big=[i for i in active if i>=4]
+    # Reassign an absent/reserved target only within the eligible big cluster.
+    enabled=enabled and len(big)>=2
+    picked={}
+    if enabled:
+        for i,name in enumerate((*PORTS,*sorted(ROLES-set(PORTS)))):
+            allowed=[x for x in big if name!='wan' or x!=picked['lan']]
+            picked[name]=wanted[name] if wanted[name] in allowed else allowed[i%len(allowed)]
+        first=[picked[p] for p in PORTS]
+        big=first+[i for i in big if i not in first]
+    return enabled,active,big,picked
+
+def route(root, targets, apply=False):
+    rows=[]
+    for line in (root/'proc/interrupts').read_text().splitlines():
+        token=re.fullmatch(r'\s*(\d+):\s+(?:\d+\s+)+GIC(?:v[23]|-\d+)?\s+(\d+)\s+Level\s+(.+)',line)
+        if not token:
+            continue
+        irq,physical,actions=token.groups()
+        if int(physical) not in DEVICES:
+            continue
+        role,pattern=DEVICES[int(physical)]
+        if not re.search(pattern,actions,re.I):
+            continue
+        hwirq=text(root/'sys/kernel/irq'/irq/'hwirq')
+        if hwirq and hwirq!=physical:
+            continue
+        base=root/'proc/irq'/irq
+        dest=base/'smp_affinity_list'
+        actual=base/'effective_affinity_list'
+        cpu=str(targets[role])
+        before=text(dest)
+        if not before:
+            continue
+        result='plan'
+        if apply:
+            try:
+                if before!=cpu:
+                    dest.write_text(cpu+'\n')
+                requested=text(dest)
+                effective=text(actual)
+                result=('OK' if effective==requested==cpu else
+                        'requested' if requested==cpu and not effective else 'pending or refused')
+            except OSError as exc:
+                result=exc.strerror
+        rows.append((role,int(irq),int(physical),before,cpu,text(actual) or '?',result))
+    return rows
+
+def summary(root,apply=False):
+    active,online,big,targets=policy(root)
+    print('Managed IRQs',active,'eligible',fmt(online),'big priority order',big)
+    print('kernel.sched_r76s_big_first',text(root/'proc/sys/kernel/sched_r76s_big_first') or 'unavailable')
+    if not active:
+        return
+    for name in PORTS:
+        params=root/'sys/module/r76s_msi/parameters'
+        current=text(params/(name+'_cpu'))
+        parent=text(params/(name+'_irq'))
+        print(name,'MSI parent IRQ',parent or '?','configured CPU',targets[name],'module CPU',current or '?')
+    print('device IRQ INTID original requested effective result')
+    for row in route(root,targets,apply):
+        print(*row)
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    sub=parser.add_subparsers(dest='op')
+    sub.add_parser('status',help='print live policy and eligible IRQs')
+    run=sub.add_parser('run',help='run a command with a subset of the current allowed CPUs')
+    run.add_argument('cores',help='big, little or an explicit set such as 4-5,7')
+    run.add_argument('command',nargs=argparse.REMAINDER)
+    args=parser.parse_args()
+    if args.op!='run':
+        summary(ROOT)
+        return
+    allowed=os.sched_getaffinity(0)
+    if args.cores in ('big','little'):
+        board(ROOT)
+        chosen=allowed&(set(range(4,8)) if args.cores=='big' else set(range(4)))
+    else:
+        chosen=cpus(args.cores)
+    need(chosen and chosen<=allowed, 'outside inherited affinity or unavailable')
+    need(args.command,'provide a command')
+    os.sched_setaffinity(0,chosen)
+    need(os.sched_getaffinity(0)==chosen,'affinity did not take effect')
+    os.execvp(args.command[0],args.command)
+
+if __name__=='__main__':
+    try:
+        main()
+    except (ValueError,OSError) as e:
+        sys.exit('r76s-pin: '+str(e))

@@ -1,0 +1,3 @@
+211d229e8c28f79b6d3949193299fe28dab63d37237b6fff13425466ace5adf6  glslang-tools_15.1.0+1.4.309.0-1_arm64.deb  https://deb.debian.org/debian/pool/main/g/glslang/glslang-tools_15.1.0+1.4.309.0-1_arm64.deb
+3244f0422d3c5cf14f5d13bc48a0cae7786d94ea0ceff22414c094388666e70d  libvulkan-dev_1.4.309.0-1_arm64.deb  https://deb.debian.org/debian/pool/main/v/vulkan-loader/libvulkan-dev_1.4.309.0-1_arm64.deb
+43a80e52a5b07920fd567cf97bddd0a68c50dab5296a7531385f5ec880c16345  spirv-tools_2025.1~rc1-1_arm64.deb  https://deb.debian.org/debian/pool/main/s/spirv-tools/spirv-tools_2025.1~rc1-1_arm64.deb

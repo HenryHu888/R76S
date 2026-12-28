@@ -1,0 +1,173 @@
+{
+  "centos_ref": "0f1fd59e1eac824e7291a35195a6096061e8611c",
+  "gitlab_patches": {
+    "11a17ba79b39add6a0ce9778398da5dbb81c6b1d": {
+      "sha256": "f2a76b844796fd20adcbd53a68ffa1f450c163ed96583d41446ccdf9220dbf83",
+      "subject": "[PATCH] libceph: Remove unused ceph_crypto_key_encode"
+    },
+    "301f3abc641397aaa495e6e329ba086afc2d3209": {
+      "sha256": "e90a9cb996a48fd5dd5f4e9e77ba58ce7d58ff6909d4a9950cc7f87f8f85a08b",
+      "subject": "[PATCH] libceph: add support for CEPH_CRYPTO_AES256KRB5"
+    },
+    "3b46495b3ea3065f4736e246e45595a290316b44": {
+      "sha256": "a461bbd0b43d80c963c3a44ad2ec565b373d3f88e4bf69723d6730651ea5ec0c",
+      "subject": "[PATCH] lib/scatterlist: Add SG_MITER_LOCAL and use it"
+    },
+    "65c75596296b71ec633c2fe4637ce76fcc582de0": {
+      "sha256": "55b5d232c5289979cbbf976b4a681a9d75222a0b92964bc343e9de9ba41ac4c3",
+      "subject": "[PATCH] libceph: introduce ceph_crypto_key_prepare()"
+    },
+    "85aaacf355191dcfc7f935c9c058b92bf42fcc52": {
+      "sha256": "8ef83507b85acec1f32d1b51ed5f8c19a2e2b9b11579dbb1a47560a2a5f077e2",
+      "subject": "[PATCH] libceph: adapt ceph_x_challenge_blob hashing and msgr1"
+    },
+    "f9d599c7861f0172ce2ffc40f1e28c4852466ddc": {
+      "sha256": "39c35fd345e70579b9010a8a134c7e9af364946448564117964a2413822200f3",
+      "subject": "[PATCH] libceph: generalize ceph_x_encrypt_offset() and"
+    }
+  },
+  "inputs": {
+    "crypto/Kconfig": [
+      "53846e1619d7d36d50e09b31c3f0ac61f58f51cc67420be12e0439f7e06b9adf",
+      "7d889ed0aa512e41be326ced776e392e7b44685dee4e047143a90ed04616df79"
+    ],
+    "crypto/Makefile": [
+      "74e092e89f0121e57ad569c48342cae7f5b1ff3151888740b9edac33b2058971",
+      "d2d7ee3a18cc8a2027be209f50f66b7917e25ef15735a650d57779ee9385d99d"
+    ],
+    "crypto/krb5/Kconfig": [
+      null,
+      "ed44f86e06cc1794a51cad2342aa1fc7370ffe8ce6adf24632a4fa76da4c85d0"
+    ],
+    "crypto/krb5/Makefile": [
+      null,
+      "e656c72a57092f11137ce384908e03f65abec4b4a220dc1f6905df948b0c4f43"
+    ],
+    "crypto/krb5/internal.h": [
+      null,
+      "079dcec8d7930f2612f9f7c76d6cff42b8e6f11c48dda8645d65ec6b8f1804e6"
+    ],
+    "crypto/krb5/krb5_api.c": [
+      null,
+      "91f6e67aa40a3ed9bb20bb5931dcbc75042408618a946414a1c86e6d496abbb5"
+    ],
+    "crypto/krb5/krb5_kdf.c": [
+      null,
+      "cdb4ecd218ce9bcdf3b2b829be44757126a42b880c4f5b5c817a402cc1a274e9"
+    ],
+    "crypto/krb5/rfc3961_simplified.c": [
+      null,
+      "676d336db974cb03b850e055cd401d4dc0c4ad0cb37cac044943200626bd7458"
+    ],
+    "crypto/krb5/rfc3962_aes.c": [
+      null,
+      "2fbbae8ced4d61aea3e9ae68c78617e5bffa04341c6b2340ff9c690f381cd9d2"
+    ],
+    "crypto/krb5/rfc6803_camellia.c": [
+      null,
+      "701416ad07f5236639e2034269f7a12801d23090a30c08b5f40b114b70ad65ec"
+    ],
+    "crypto/krb5/rfc8009_aes2.c": [
+      null,
+      "3274270dae854f5fff72f77b57b5dca1533258dd35027a28f2eb8266664da21a"
+    ],
+    "crypto/krb5/selftest.c": [
+      null,
+      "0ea17c335c8414552ec1b8df375482ce75f75c801e2c7983fb220bf3cdfd0fd3"
+    ],
+    "crypto/krb5/selftest_data.c": [
+      null,
+      "0db0401ab89fc78efdf11bb1388ca2caeb566e4b21749fae37c5312fb8a2c4a3"
+    ],
+    "crypto/krb5enc.c": [
+      null,
+      "b1a3484a3c694910014532059c1eeb9185ba132c789257e593165b1e170708ff"
+    ],
+    "drivers/block/rbd.c": [
+      "4a7449f88cdcfb0681a0db00d57fca2968abc3a4e2776595e2940da65c15a153",
+      "e16a0ec48b31ec4830beb7fbe124a626ec774785eead3d7d87559a7fd482236d"
+    ],
+    "include/crypto/authenc.h": [
+      "00c5b4e291179a07970eebf08f213cf5b641b36af0401133f8d2541e63ac51f0",
+      "39ecdb7e8efd1feff55a451d938091059d95c2afbcdb78e060f6185aa01796ed"
+    ],
+    "include/crypto/krb5.h": [
+      null,
+      "040eb97cd815661548ab918f49cdbed3c5bb0747f4e408ab4a978a7fb1a3d5c5"
+    ],
+    "include/linux/ceph/ceph_fs.h": [
+      "a1f699a9519138e6f97c38a72d82f99ae17a58dbc65ebd72a787ab81ce0c20f9",
+      "b674e2085f2986aa694a500237dc055cb73b5e3ee66a0c6af5c275deeedaaa96"
+    ],
+    "include/linux/scatterlist.h": [
+      "d3eac12ae707ef0c2f0a66a43ea06a66f91291cee5bf4ac8219273636144a3a9",
+      "5805818e07a995197a3f2ec85fa1e0d2005733576b65132f03d9c9a4273eca56"
+    ],
+    "lib/scatterlist.c": [
+      "c95406351e0759def30e8d938fbbe486716719fde66e81bdb63c96e320bc9aa5",
+      "99c62f290060001d36b8583300782474dae543ef7e8d09c65cb0bf1d6fa5429c"
+    ],
+    "net/ceph/Kconfig": [
+      "93201fe8325baf6684f34b45572faec19639284d0acc30af1337d51914c1cf52",
+      "8016a8a71e544ac33e99ed29607e8ce075dffd531da8283f04ff953952168469"
+    ],
+    "net/ceph/auth.c": [
+      "f27fc48c4614f9b0597313bb476ca42a023097af3f98f33ba2fadf0137c6f90f",
+      "f66920e1cca7d30bb737a4c958606d458387b0d5e09846a5615c3fdcbde01f28"
+    ],
+    "net/ceph/auth_x.c": [
+      "30fd8af5d332b252c882eb5c66de7844e79ede0397e144204c8bacccad82c126",
+      "aeb812b00a94380d23ee9ea356cedb4e45776215ca9a3b9f2fdacf5f59f97d08"
+    ],
+    "net/ceph/auth_x_protocol.h": [
+      "6ab9d8c0e291789f4ea2778d5778bc227f37ddd358cc6359c324571dccba4021",
+      "c3dd4f09108a62e02c2b3b62c604c11a6529caefc95d55af3505b4aa99ef2b9f"
+    ],
+    "net/ceph/ceph_common.c": [
+      "e12608e757a8495d38ee5443ee0cfe5b61cf48b8c59290751ee809ad02ec5501",
+      "b48802a4cc2fe61c4635736c0c209e0d6f1c7a202f5e9b343cb4aee1b0652a1f"
+    ],
+    "net/ceph/cls_lock_client.c": [
+      "7485bde7a75f01944734d56d8b8ea3967ca81dba5526886f5ed50ee544380645",
+      "a5eefe5b236d0ff9897ddfe74dbf30c066265dcce63aa03e372c4e7fee7a03d2"
+    ],
+    "net/ceph/crush/crush.c": [
+      "c3ff27f06e7f4da238c0c4a4ca3cc1144a790185263c81c3c9e10273ae91d60a",
+      "87b64e906a37cd13c88eec3adab99315f7c45333419febaf97b710e37c78f8a4"
+    ],
+    "net/ceph/crypto.c": [
+      "6549dbeab2338123ed4e0d1716d770993cc0746655818c18d3af5cc3ac169769",
+      "da520b292c57d88000ac7b910df9996b6eee2db6fcb606eb91c7632c9cf7315f"
+    ],
+    "net/ceph/crypto.h": [
+      "07014f02c65f402b07ab85b2787944e8b4a170c7c9e3a9e7e260bfe3188b9800",
+      "03a14938ecfb3186701513e09d970cc5b6322ab852128142f94a0d18cd1a872a"
+    ],
+    "net/ceph/decode.c": [
+      "17e9e05e000ce1346c802843fb67f1afa6e2562f36b437019b7177ddd7ea53c5",
+      "cee084ccf634a29d691e22747a607360644531c4a0b2a439279fb6306c0e3b5f"
+    ],
+    "net/ceph/messenger_v1.c": [
+      "d328207c1f109d701588d68abaafdba4820c991d2949c4004f8b0dbc4d3ef3e6",
+      "09c5bebcad44ec99710af82951450418ea7953f710c5fa4090f2c88666b145bb"
+    ],
+    "net/ceph/messenger_v2.c": [
+      "bb9ded1ce8f00673d1281fbb1cc8d956aca892afeaedd9b6264239e90e56d159",
+      "e36f4fb6a76076d17456ff8f3c8ffdc17e702494f6690fb1b3b3cfbd7ff5a524"
+    ],
+    "net/ceph/mon_client.c": [
+      "0a1c5d0904746394f96666b61ef3d433e0c07bb84c8d042426a304e889a9a4cf",
+      "9d67182d688e633bea248772d4a5ba29e7b3c27a2c836b71581074319246e294"
+    ],
+    "net/ceph/osd_client.c": [
+      "85ca3186edf90e83b0644c513fa9ac4d4d5db2efa1c834d35a639ed1f9f183d8",
+      "ad333ba1ef70839ed016a347ca3655186e80e5c4503e1d6be2c59a3f63fa5046"
+    ],
+    "net/ceph/osdmap.c": [
+      "f927d4da8341191f6e9b6e37373c49dcd244f3f6931094db8c29f1c688e7fc95",
+      "35d085e6e71fa06ede9ac634f50bebb1c3c5cb10cc0f0abd9de9c05f21cf49f2"
+    ]
+  },
+  "stable": "6.12.123",
+  "tar_xz_sha256": "392e4f76ff9c70efabf4dc6d35ed340934b8b8c58e1c02fe8e19c53d842d37d5"
+}

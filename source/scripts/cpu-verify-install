@@ -1,0 +1,17 @@
+#!/bin/bash
+set -euo pipefail
+root=${1:?offline image root}
+[[ $(realpath -e "$root") == "$root" && $root == /build/* && $root != /build/rootfs/* && -f $root/etc/debian_version ]]
+stage=/build/r13-onnx/cpu-verify/stage
+(cd "$stage"; sha256sum -c --strict SHA256SUMS)
+(cd /repo; sha256sum -c --strict "$stage/INPUTS.sha256")
+for name in monitor thermal bench cycles; do
+    cmp "/repo/scripts/r76s-$name" "$root/usr/local/sbin/r76s-$name"
+done
+cmp /repo/overlay/common/usr/local/sbin/r76s-pin "$root/usr/local/sbin/r76s-pin"
+test -x "$root/usr/bin/taskset"
+for name in cpu-verify-neon.so cpu-verify-residency; do
+    install -Dm755 "$stage/$name" "$root/usr/local/libexec/r76s/$name"
+done
+install -Dm755 "$stage/r76s-cpu-verify" "$root/usr/local/sbin/r76s-cpu-verify"
+echo 'PASS native CPU checker and original wake-location indicator installed'

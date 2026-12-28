@@ -1,0 +1,27 @@
+#!/bin/bash
+# Private runtime for RK3576. It never replaces Debian GLVND, GL, GBM or the ICD loaders.
+set -euo pipefail
+src=/repo/work/downloads/mali
+prefix=/opt/r76s/mali
+dst=/build/stage/media$prefix
+install -d "$dst"/{lib,icd}
+install -m644 "$src"/{gpu-chips.txt,END_USER_LICENCE_AGREEMENT.txt} "$dst/"
+grep -Eq 'bifrost-g52:.*rk3576' "$dst/gpu-chips.txt"
+so=libmali-bifrost-g52-g29p1.so
+install -m644 "$src/$so" "$dst/lib/$so"
+names=$(nm -D --defined-only "$dst/lib/$so" | awk '{print $3}')
+for func in eglGetPlatformDisplay glDrawArrays gbm_create_device clIcdGetPlatformIDsKHR vk_icdGetInstanceProcAddr; do
+    grep -qx "$func" <<<"$names"
+done
+for name in libmali.so.1 libEGL.so.1 libGLESv1_CM.so.1 libGLESv2.so.2 libgbm.so.1; do
+    ln -sfn "$so" "$dst/lib/$name"
+    ln -sfn "$name" "$dst/lib/${name%.*}"
+done
+echo "$prefix/lib/libmali.so.1" >"$dst/icd/mali.icd"
+cat >"$dst/mali.json" <<EOF
+{
+  "file_format_version": "1.0.0",
+  "ICD": {"library_path": "$prefix/lib/libmali.so.1", "api_version": "1.3.276"}
+}
+EOF
+cmp "$src/$so" "$dst/lib/$so"

@@ -1,0 +1,658 @@
+#!/usr/bin/python3
+"""Validate RK3576 inference against an independent FP32 ONNX run, fully offline."""
+import argparse
+import base64
+import contextlib
+import ctypes as c
+import datetime
+import fcntl
+import hashlib
+import json
+import math
+import multiprocessing as mp
+import os
+from pathlib import Path
+import re
+import resource
+import runpy
+import signal
+import struct
+import sys
+import time
+import zlib
+
+RT = Path("/usr/local/lib/librknnrt.so")
+RUNTIME_SHA = "4b6cc575bedf8952b13db4b1190fa3b3d2ac213f00be774ff6ccd19d651970c0"
+MODEL_SHA = "aa468c615e6c501213681ab96ed9c0554a3dfdc19d7a04ea8249db40da131052"
+VECTORS_SHA = "fade597f85852139b9c0a40dabe329e90a9e9897809b4b9308d3429dd7576093"
+ONNX_SHA = "fb3a7ac4e8c142fdf1ca870c680f519aa6fa1ec25b53d0f5438282303d079b2a"
+THERMAL_LIMIT = 82000
+ERROR_LIMIT = 0.005
+PIXELS = 64 * 64 * 3
+LABELS = [c0 + "-" + kind for c0 in ("warm", "cool")
+          for kind in ("vertical", "horizontal", "down", "up")]
+U8, I8, U, I, Q, V = c.c_uint8, c.c_int8, c.c_uint32, c.c_int32, c.c_uint64, c.c_void_p
+
+
+class Count(c.Structure):
+    _fields_ = [("n_input", U), ("n_output", U)]
+
+
+class Attr(c.Structure):
+    _fields_ = [("index", U), ("n_dims", U), ("dims", U * 16), ("name", c.c_char * 256),
+                ("n_elems", U), ("size", U), ("fmt", I), ("type", I), ("qnt_type", I),
+                ("fl", I8), ("zp", I), ("scale", c.c_float), ("w_stride", U),
+                ("size_with_stride", U), ("pass_through", U8), ("h_stride", U)]
+
+
+class Version(c.Structure):
+    _fields_ = [("api_version", c.c_char * 256), ("drv_version", c.c_char * 256)]
+
+
+class Input(c.Structure):
+    _fields_ = [("index", U), ("buf", V), ("size", U), ("pass_through", U8),
+                ("type", I), ("fmt", I)]
+
+
+class Output(c.Structure):
+    _fields_ = [("want_float", U8), ("is_prealloc", U8), ("index", U),
+                ("buf", V), ("size", U)]
+
+
+def check(value, reason):
+    if not value:
+        raise ValueError(reason)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_file(path, digest, limit):
+    check(path.is_file() and 0 < path.stat().st_size <= limit, "Missing or invalid " + path.name)
+    data = path.read_bytes()
+    check(sha(data) == digest, "SHA256 mismatch for " + path.name)
+    return data
+
+
+def vectors(data, onnx_sha):
+    doc = json.loads(data)
+    check(doc["schema"] == 1 and doc["labels"] == LABELS and doc["onnx_sha256"] == onnx_sha,
+          "Wrong reference model or labels")
+    check(32 <= len(doc["cases"]) <= 96, "Need 32 standard cases and at most 64 extra RGB images")
+    result = []
+    hashes = set()
+    for i, case in enumerate(doc["cases"]):
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(base64.b64decode(case["rgb"], validate=True), PIXELS + 1)
+        check(len(raw) == PIXELS and decoder.eof and not decoder.unused_data and
+              sha(raw) == case["input_sha256"], f"Bad RGB sample {i}")
+        y = case["expected"]
+        check(len(y) == 8 and all(math.isfinite(v) for v in y), f"Invalid FP32 reference {i}")
+        label = case["class"]
+        if i < 32:
+            check(label == i % 8 and y.index(max(y)) == label, f"Incorrect reference label {i}")
+            check(case["input_sha256"] not in hashes, "Repeated validation input")
+            hashes.add(case["input_sha256"])
+        else:
+            check(label is None, "Additional RGB frames have no assigned class")
+        result.append((raw, y, label))
+    return result
+
+
+class UnsupportedSDK(ValueError):
+    """An explicitly requested RKNN ABI or API is unavailable."""
+
+
+class RunExtend(c.Structure):
+    _fields_ = [("frame_id", Q), ("non_block", I), ("timeout_ms", I), ("fence_fd", I)]
+
+
+class OutputExtend(c.Structure):
+    _fields_ = [("frame_id", Q)]
+
+
+FENCE_OUT = 0x80  # RKNN_FLAG_FENCE_OUT_OUTSIDE, required by this SDK for rknn_wait
+NO_FRAME_ID = (1 << 64) - 1
+
+
+def library(path, mode="sync"):
+    check(mode in ("sync", "wait"), "Unsupported submission mode")
+    lib = c.CDLL(str(path))
+    functions = [
+        ("init", [c.POINTER(Q), V, U, U, V]), ("set_core_mask", [Q, I]),
+        ("query", [Q, I, V, U]), ("inputs_set", [Q, U, c.POINTER(Input)]),
+        ("run", [Q, c.POINTER(RunExtend)]),
+        ("outputs_get", [Q, U, c.POINTER(Output), c.POINTER(OutputExtend)]),
+        ("outputs_release", [Q, U, c.POINTER(Output)]), ("destroy", [Q]),
+    ]
+    if mode == "wait":
+        functions.append(("wait", [Q, c.POINTER(RunExtend)]))
+    for func, args in functions:
+        try:
+            f = getattr(lib, "rknn_" + func)
+        except AttributeError as exc:
+            raise UnsupportedSDK(f"Unsupported RKNN SDK, missing rknn_{func} for {mode} mode") from exc
+        f.argtypes, f.restype = args, I
+    return lib
+
+
+def call(func, *args):
+    rc = func(*args)
+    check(rc == 0, f"{func.__name__} returned {rc}")
+
+
+@contextlib.contextmanager
+def release_with(func, *args):
+    """Preserve a failed score or wait even when cleanup also fails."""
+    try:
+        yield
+    except Exception as primary:
+        try:
+            call(func, *args)
+        except Exception as cleanup:
+            raise ValueError(f"{primary}. Cleanup also failed with {cleanup}") from primary
+        raise
+    else:
+        call(func, *args)
+
+
+def decode(value):
+    return value.decode("utf-8", errors="replace").strip()
+
+
+@contextlib.contextmanager
+def session(path, model, mask, mode="sync"):
+    check(mask in (1, 2, 3), "Invalid RK3576 core mask")
+    lib = library(path, mode)
+    model_data = c.create_string_buffer(model, len(model))
+    ctx = Q()
+    flags = FENCE_OUT if mode == "wait" else 0
+    rc = lib.rknn_init(c.byref(ctx), model_data, len(model), flags, None)
+    if rc == -5 and flags == FENCE_OUT:
+        raise UnsupportedSDK("RKNN SDK rejected output fence mode, rknn_init returned -5")
+    check(rc == 0, f"rknn_init returned {rc}")
+    with release_with(lib.rknn_destroy, ctx):
+        rc = lib.rknn_set_core_mask(ctx, mask)
+        if mask == 3 and rc == -5:
+            raise UnsupportedSDK("RKNN SDK rejected mask 3, rknn_set_core_mask returned -5")
+        check(rc == 0, f"rknn_set_core_mask returned {rc} for mask {mask}")
+
+        def query(kind, value):
+            call(lib.rknn_query, ctx, kind, c.byref(value), c.sizeof(value))
+            return value
+
+        counts = query(0, Count())
+        check(counts.n_input == counts.n_output == 1, "Unexpected RKNN tensor count")
+        version = query(5, Version())
+        info = dict(mask=mask, init_flags=flags, runtime=decode(version.api_version),
+                    driver=decode(version.drv_version))
+        for direction, key in ((1, "input"), (2, "output")):
+            attr = query(direction, Attr(index=0))
+            check(attr.index == 0 and 1 <= attr.n_dims <= 4, "Invalid RKNN tensor rank/index")
+            shape = list(attr.dims[:attr.n_dims])
+            check(attr.n_elems == math.prod(shape), "Inconsistent RKNN tensor size")
+            if key == "input":
+                check((attr.fmt, shape) in ((1, [1, 64, 64, 3]), (0, [1, 3, 64, 64])),
+                      f"Invalid RGB layout {attr.fmt} {shape}")
+            else:
+                check(attr.n_elems == 8 and 8 in shape, f"Invalid classifier output {shape}")
+            info[key] = dict(name=decode(attr.name), dims=shape, elements=attr.n_elems,
+                             layout=attr.fmt, dtype=attr.type, quantization=attr.qnt_type,
+                             size_bytes=attr.size, size_with_stride=attr.size_with_stride)
+        yield lib, ctx, info
+
+
+def classify(lib, ctx, inbuf, reference, index, mode="sync"):
+    # Only one input is outstanding. RKNN_FLAG_ASYNC_MASK can return a
+    # previous frame and must not be mixed with this same-frame check.
+    input0 = Input(0, c.addressof(inbuf), PIXELS, 0, 3, 1)  # UINT8, NHWC
+    out = Output(want_float=1, index=0)
+    call(lib.rknn_inputs_set, ctx, 1, c.byref(input0))
+    request_id = NO_FRAME_ID
+    output_id = None
+    if mode == "wait":
+        request = RunExtend(frame_id=NO_FRAME_ID, non_block=1, timeout_ms=6000, fence_fd=-1)
+        output_id = OutputExtend(frame_id=NO_FRAME_ID)
+        call(lib.rknn_run, ctx, c.byref(request))
+        request_id = request.frame_id
+        call(lib.rknn_wait, ctx, c.byref(request))
+    else:
+        check(mode == "sync", "Unsupported submission mode")
+        call(lib.rknn_run, ctx, None)
+    ext = c.byref(output_id) if output_id is not None else None
+    call(lib.rknn_outputs_get, ctx, 1, c.byref(out), ext)
+    with release_with(lib.rknn_outputs_release, ctx, 1, c.byref(out)):
+        check(out.buf and out.index == 0 and out.size == 32, "Invalid FP32 output allocation")
+        # SDK 2.5.0 can leave both optional frame IDs untouched. Never
+        # treat two unmodified sentinel values as a match.
+        matched = (request_id != NO_FRAME_ID and output_id is not None and
+                   output_id.frame_id != NO_FRAME_ID)
+        if matched:
+            check(output_id.frame_id == request_id,
+                  f"Case {index} frame ID mismatch {output_id.frame_id} vs {request_id}")
+        raw = c.string_at(out.buf, out.size)
+        tick = time.monotonic()
+        error = compare(raw, *reference[1:], index)
+        return raw, error, matched, time.monotonic() - tick
+
+
+def compare(raw, expected, label, index):
+    actual = struct.unpack("<8f", raw)
+    check(all(math.isfinite(v) for v in actual), f"Case {index} non-finite score")
+    errors = [abs(a - b) for a, b in zip(actual, expected, strict=True)]
+    worst = max(errors)
+    k = errors.index(worst)
+    check(worst <= ERROR_LIMIT,
+          f"Case {index} score {k} is {actual[k]:.7g}, expected {expected[k]:.7g}")
+    if label is not None:
+        check(actual.index(max(actual)) == label, f"Case {index} wrong class")
+    return worst
+
+
+def sync_files():
+    """List process-owned Linux output fences without closing any SDK FD."""
+    fds = set()
+    for entry in Path("/proc/self/fd").iterdir():
+        try:
+            if "sync_file" in str(entry.readlink()):
+                fds.add(int(entry.name))
+        except FileNotFoundError:
+            continue  # The temporary /proc directory iterator is already closed.
+    return fds
+
+
+def residual_fences(prior, maximum):
+    active = sync_files()
+    check(prior <= active, "An inherited sync_file disappeared")
+    new = active - prior
+    check(len(new) <= maximum, f"Unexpected residual sync_file count {len(new)}")
+    # arm64 linux/sync_file.h, SYNC_IOC_FILE_INFO is _IOWR('>', 4,
+    # struct sync_file_info). A count-only query never supplies an array.
+    layout = struct.Struct("<32siIIIQ")
+    request = (3 << 30) | (layout.size << 16) | (ord(">") << 8) | 4
+    for fd in new:
+        buf = bytearray(layout.size)
+        fcntl.ioctl(fd, request, buf)
+        _, status, _, count, _, _ = layout.unpack(buf)
+        check(status == 1 and count > 0, f"Residual sync_file status {status} with {count} fences")
+    return len(new)
+
+
+def merge_batch(total, row, elapsed):
+    for key in ("mask", "physical_cores", "cpu_affinity", "init_flags", "runtime", "driver",
+                "input", "output", "batch_limit", "output_sha256"):
+        check(total[key] == row[key], f"Combined wait batches disagree on {key}")
+    frames = total["verified_frames"] + row["verified_frames"]
+    total["mean_api_ms"] = round(sum(r["mean_api_ms"] * r["verified_frames"]
+                                      for r in (total, row)) / frames, 6)
+    for key in ("verified_frames", "verified_scores", "labelled_correct", "wait_calls",
+                "matched_frame_ids", "worker_batches", "residual_sync_files"):
+        total[key] += row[key]
+    for key in ("peak_residual_sync_files", "max_abs_error"):
+        total[key] = max(total[key], row[key])
+    total["per_case_max_error"] = list(map(max, total["per_case_max_error"], row["per_case_max_error"]))
+    total["elapsed_s"] = round(elapsed, 6)
+
+
+def measure(conn, path, model, cases, mask, pin, mode, limit):
+    prior = sync_files()
+    if limit:
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft != resource.RLIM_INFINITY:
+            check(soft - len(os.listdir("/proc/self/fd")) >= limit + 32,
+                  "Insufficient file descriptors for bounded RKNN wait batch")
+    physical = [k for k in (0, 1) if mask & (1 << k)]
+    core = physical[0] if len(physical) == 1 else None
+    seed = mask - 1
+    if pin:
+        big = os.sched_getaffinity(0) & {4, 5, 6, 7}
+        check(big, "No allowed Cortex-A72 CPU")
+        preferred = {1: {4, 5}, 2: {6, 7}, 3: {4, 5, 6, 7}}[mask]
+        os.sched_setaffinity(0, big & preferred or big)
+    inputs = [c.create_string_buffer(raw, len(raw)) for raw, _, _ in cases]
+    first_result = [None] * len(cases)
+    errors = [0.0] * len(cases)
+    with session(path, model, mask, mode) as (lib, ctx, meta):
+        # Warm-up must work before counting IRQs or timing. Keep it out of throughput.
+        first_result[seed], _, _, _ = classify(lib, ctx, inputs[seed], cases[seed], seed, mode)
+        conn.send(("ready", mask))
+        check(conn.poll(40), "Start deadline exceeded")
+        start, deadline, initial = conn.recv()
+        time.sleep(max(0.0, start - time.monotonic()))
+        begin = time.monotonic()
+        check(begin < start + 0.25, "Worker start skew exceeded 250 ms")
+        n = labelled = frame_ids = 0
+        api_s = 0.0
+        # A rollover worker always completes two passes, including when
+        # its startup crossed the end of the requested timing window.
+        while ((not limit or n < limit) and
+               (time.monotonic() < deadline or (not initial and n < 2 * len(cases)))):
+            index = (n + seed * 13) % len(cases)
+            label = cases[index][2]
+            tick = time.monotonic()
+            value, err, matched, verify_s = classify(lib, ctx, inputs[index], cases[index], index, mode)
+            api_s += time.monotonic() - tick - verify_s
+            frame_ids += int(matched)
+            if first_result[index] is None:
+                first_result[index] = value
+            check(first_result[index] == value, f"Unstable repeated score on case {index}")
+            errors[index] = max(errors[index], err)
+            n += 1
+            labelled += int(label is not None)
+        elapsed = time.monotonic() - start
+        check(n >= 2 * len(cases), f"Too few verified frames ({n} of {2 * len(cases)}), increase the test duration")
+        check(start + elapsed <= deadline + 2.0 and 0 < api_s <= elapsed, "Invalid timing")
+    residual = residual_fences(prior, n + 1 if limit else 0)
+    scores = [list(struct.unpack("<8f", buf)) for buf in first_result]
+    return dict(core=core, physical_cores=physical, cpu_affinity=sorted(os.sched_getaffinity(0)), **meta,
+                worker_batches=1, batch_limit=limit, residual_sync_files=residual,
+                peak_residual_sync_files=residual, wait_calls=n if mode == "wait" else 0, matched_frame_ids=frame_ids,
+                verified_frames=n, labelled_correct=labelled, verified_scores=n * 8,
+                elapsed_s=round(elapsed, 6), start_lag_ms=round(1000 * (begin - start), 3),
+                mean_api_ms=round(api_s * 1000 / n, 6), max_abs_error=max(errors),
+                per_case_max_error=errors, scores=scores,
+                output_sha256=sha(b"".join(first_result)))
+
+
+def worker(conn, *args):
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        conn.send(("done", measure(conn, *args)))
+    except UnsupportedSDK as exc:
+        conn.send(("unsupported", str(exc)[:320]))
+    except Exception as exc:
+        conn.send(("failed", str(exc)[:320]))
+    finally:
+        conn.close()
+
+
+def irq_counts(text=None):
+    if text is None:
+        text = Path("/proc/interrupts").read_text()
+    lines = text.splitlines()
+    check(lines and lines[0].split() == [f"CPU{i}" for i in range(8)], "Incomplete IRQ CPU list")
+    counts = {}
+    for line in lines[1:]:
+        fields = line.split()
+        if len(fields) < 12 or not fields[0].endswith(":"):
+            continue
+        descriptor = " ".join(fields[9:])
+        if not re.search(r"\b27700000\.(?:npu|rknpu)\b", descriptor):
+            continue
+        # RK3576 GIC SPI 247 and 248 are INTIDs 279 and 280. Linux IRQ
+        # numbers can change across boots. Both actions have the same name.
+        match = re.search(r"\b(279|280)\b", descriptor)
+        if match:
+            core = int(match[1]) - 279
+            check(core not in counts, "Duplicate NPU IRQ action")
+            counts[core] = sum(map(int, fields[1:9]))
+    check(set(counts) == {0, 1}, "Both RK3576 NPU IRQ lines are required")
+    return counts
+
+
+def frequencies():
+    for name in ("27700000.npu", "27700000.rknpu"):
+        path = Path("/sys/class/devfreq") / name / "cur_freq"
+        if path.is_file():
+            try:
+                value = int(path.read_text())
+                return value if 0 < value < 2_000_000_000 else None
+            except (OSError, ValueError):
+                return None
+    return None
+
+
+def layout(channels, release):
+    if release in channels:
+        return release
+    candidates = [k for k in channels if release.startswith(k + "-")]
+    check(len({tuple(channels[k]) for k in candidates}) == 1, "Unknown or ambiguous thermal layout")
+    return max(candidates, key=len)
+
+
+def temperatures():
+    monitor = runpy.run_path("/usr/local/sbin/r76s-monitor")
+    kernel = os.uname().release
+    # Trial kernels may carry an additional local suffix. The monitor still
+    # requires every zone name for this kernel family and validates each value.
+    selected = layout(monitor["CHANNELS"], kernel)
+    return lambda: monitor["temperatures"](Path("/sys/class/thermal"), selected)
+
+
+def group(cores, seconds, model, cases, read, path=RT, irq=irq_counts, freq=frequencies, pin=True,
+          mode="sync", combined=False):
+    check(cores in ([0], [1], [0, 1]), "Expected core 0, core 1 or both cores")
+    check(not combined or cores == [0, 1], "Mask 3 requires both cores")
+    masks = [3] if combined else [1 << core for core in cores]
+    ctx = mp.get_context("fork")
+    procs = []
+    receivers = {}
+    peaks = {}
+    samples, rates = 0, {}
+
+    def sample():
+        nonlocal samples
+        values = read()
+        check(len(values) == 6 and "npu-thermal" in values and
+              (not peaks or peaks.keys() == values.keys()), "Lost a thermal sensor")
+        check(-20000 < min(values.values()) <= max(values.values()) < THERMAL_LIMIT,
+              "Invalid temperature or thermal cutoff")
+        for name, value in values.items():
+            peaks[name] = max(peaks.get(name, value), value)
+        samples += 1
+        hz = freq()
+        if hz is not None:
+            rates[hz] = rates.get(hz, 0) + 1
+
+    def receive(stage, deadline):
+        pending = receivers.copy()
+        result = {}
+        while pending:
+            check(time.monotonic() <= deadline, "RKNN " + stage + " timeout")
+            sample()
+            for mask, conn in list(pending.items()):
+                if not conn.poll(0):
+                    continue
+                try:
+                    tag, data = conn.recv()
+                except EOFError as exc:
+                    raise ValueError(f"Mask {mask} worker exited without reply") from exc
+                if tag == "unsupported":
+                    raise UnsupportedSDK(f"Mask {mask} {data}")
+                check(tag == stage, f"Mask {mask} {tag}: {data}")
+                result[mask] = data
+                del pending[mask]
+            if pending:
+                next(iter(pending.values())).poll(0.08)
+        return [result[k] for k in masks]
+
+    # In 2.5.0, a mask-3 graph using two hardware submits can retain a
+    # sync_file for every frame even after destroy. Use disposable processes
+    # with bounded work. Never guess which SDK descriptor can be closed.
+    limit = len(cases) * (192 // len(cases)) if combined and mode == "wait" else None
+    reports = None
+    sample()
+    while True:
+        try:
+            for mask in masks:
+                receive_end, child = ctx.Pipe()
+                p = ctx.Process(target=worker, args=(child, path, model, cases, mask, pin, mode, limit))
+                p.start()
+                child.close()
+                procs.append(p)
+                receivers[mask] = receive_end
+            ready_by = time.monotonic() + 30 if reports is None else deadline + 8
+            check(receive("ready", ready_by) == masks, "Worker identity mismatch")
+            initial = reports is None
+            if initial:
+                before = irq()
+                start = at = time.monotonic() + 0.2
+                deadline = start + seconds
+            else:
+                at = time.monotonic()
+            for conn in receivers.values():
+                conn.send((at, deadline, initial))
+            current = receive("done", deadline + 8)
+            sample()
+            for p in procs:
+                p.join(timeout=2)
+                check(p.exitcode == 0, "RKNN worker cleanup failed")
+        finally:
+            for p in procs:
+                if p.is_alive():
+                    p.terminate()
+            for p in procs:
+                p.join(timeout=1)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=2)
+            for conn in receivers.values():
+                conn.close()
+            receivers.clear()
+            procs.clear()
+        completed = at + max(row["elapsed_s"] for row in current)
+        check(completed <= deadline + 2, "Combined measurement exceeded the requested duration")
+        if reports is None:
+            reports = current
+        else:
+            merge_batch(reports[0], current[0], completed - start)
+        if not limit or completed >= deadline - 0.000001:
+            break
+    after = irq()
+    deltas = [after[k] - before[k] for k in (0, 1)]
+    for core, amount in enumerate(deltas):
+        if core in cores:
+            check(amount > 0, f"No core {core} NPU IRQ in measurement window")
+        else:
+            check(amount == 0, f"Unexpected core {core} NPU IRQ, check mask and other clients")
+    check(len({r["output_sha256"] for r in reports}) == 1, "Dual-core outputs disagree")
+    wall_s = max(r["elapsed_s"] for r in reports)
+    total = sum(r["verified_frames"] for r in reports)
+    check([r["mask"] for r in reports] == masks, "Mask assignment mismatch")
+    return dict(mode=mode, masks=masks, requested_seconds=seconds, elapsed_s=wall_s, verified_frames=total,
+                fps=round(total / wall_s, 3), cores=reports, irq_delta=deltas,
+                thermal_samples=samples, peak_mC=peaks, devfreq_hz_samples=rates)
+
+
+def board():
+    check(os.uname().machine == "aarch64" and sys.byteorder == "little", "Requires arm64")
+    sizes = [c.sizeof(t) for t in (Count, Attr, Version, Input, Output, RunExtend, OutputExtend)]
+    check(sizes == [8, 376, 512, 32, 24, 24, 8], "RKNN ABI mismatch")
+    ids = Path("/proc/device-tree/compatible").read_bytes().split(b"\0")
+    check(b"rockchip,rk3576" in ids and set(ids) & {b"friendlyelec,nanopi-r76s", b"friendlyarm,nanopi-r76s"},
+          "Requires a NanoPi R76S")
+    dev = Path("/sys/bus/platform/devices/27700000.npu")
+    check((dev / "driver").resolve(strict=True).name.lower() == "rknpu", "RKNPU driver not bound")
+    check(b"rockchip,rk3576-rknpu" in (dev / "of_node/compatible").read_bytes().split(b"\0"),
+          "RKNPU device tree mismatch")
+    irq_counts()
+    profile = re.search(r"\br76s\.profile=([-_a-zA-Z0-9]+)", Path("/proc/cmdline").read_text())
+    return profile[1] if profile else "unspecified"
+
+
+def cancel(signum, _frame):
+    raise InterruptedError(f"Interrupted by signal {signum}")
+
+
+def check_runtime(path, report):
+    check(path.is_file() and 0 < path.stat().st_size <= 32 << 20, "Missing or invalid librknnrt.so")
+    digest = sha(path.read_bytes())
+    report["runtime_sha256"] = digest
+    if digest != RUNTIME_SHA:
+        raise UnsupportedSDK(f"Unsupported RKNN Runtime build {digest}, expected the pinned 2.5.0 SDK "
+                             f"{RUNTIME_SHA}. The unverified library was not loaded")
+
+
+def run_groups(args, report, model, cases, read):
+    plans = (("core0", [0]), ("core1", [1]), ("dual", [0, 1]), ("combined", [0, 1]))
+    digests = set()
+    for mode in (("sync", "wait") if args.mode == "both" else (args.mode,)):
+        suffix = "_wait" if mode == "wait" else ""
+        for name, cores in plans:
+            if args.only not in ("all", name):
+                continue
+            key = name + suffix
+            seconds = args.dual_seconds if name == "dual" else args.seconds
+            report["stage"] = key
+            print("Starting", key, seconds, "s", flush=True)
+            row = group(cores, seconds, model, cases, read, mode=mode, combined=name == "combined")
+            report["groups"][key] = row
+            digests.update(item["output_sha256"] for item in row["cores"])
+            check(len(digests) == 1, "Output digests differ across cores or submission modes")
+            maximum = max(item["max_abs_error"] for item in row["cores"])
+            print(f"{key} frames={row['verified_frames']} fps={row['fps']:.3f} "
+                  f"max_abs_error={maximum:.7g} irq={row['irq_delta']} "
+                  f"peak_mC={max(row['peak_mC'].values())}", flush=True)
+        if args.only == "all":
+            groups = report["groups"]
+            single = max(groups[k + suffix]["fps"] for k in ("core0", "core1"))
+            for name in ("dual", "combined"):
+                report[name + "_vs_best_single" + suffix] = round(groups[name + suffix]["fps"] / single, 5)
+    check(len(digests) == 1, "No validated RKNN scores")
+    report["output_sha256"] = next(iter(digests))
+
+
+def validate(args):
+    check(1 <= args.seconds <= 120 and 1 <= args.dual_seconds <= 1800, "Duration out of range")
+    check(not args.out.exists() and not args.out.is_symlink() and args.out.parent.is_dir(),
+          "Choose a new report path")
+    report = dict(schema=2, passed=False, status="failed", stage="input", kernel=os.uname().release,
+                  utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                  rknn_sha256=args.model_sha256, onnx_sha256=args.onnx_sha256,
+                  vectors_sha256=args.vectors_sha256, runtime_sha256=None,
+                  expected_runtime_sha256=RUNTIME_SHA, requested_mode=args.mode,
+                  requested_group=args.only, labels=LABELS, error_limit=ERROR_LIMIT,
+                  thermal_cutoff_mC=THERMAL_LIMIT, groups={})
+    # Record failures during preflight too. Never replace evidence from an older run.
+    with args.out.open("x") as out:
+        try:
+            model = load_file(args.data / "r76s-stripes.rknn", args.model_sha256, 2 << 20)
+            cases = vectors(load_file(args.data / "r76s-stripes.json", args.vectors_sha256, 3 << 20),
+                            args.onnx_sha256)
+            report["test_cases"] = len(cases)
+            report["stage"] = "runtime"
+            check_runtime(RT, report)
+            report["stage"] = "board"
+            report["profile"] = board()
+            run_groups(args, report, model, cases, temperatures())
+            report.update(passed=True, status="passed", stage="complete")
+        except (Exception, KeyboardInterrupt) as issue:
+            report["failure"] = str(issue)[:640] or type(issue).__name__
+            if isinstance(issue, UnsupportedSDK):
+                report["status"] = "unsupported"
+            raise
+        finally:
+            json.dump(report, out, indent=2, allow_nan=False)
+            out.write("\n")
+    print("PASS all measured RKNN scores match FP32 ONNX within tolerance", args.out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data", type=Path, default=Path("/usr/share/r76s/samples"),
+                        help="Directory with r76s-stripes.rknn and r76s-stripes.json")
+    parser.add_argument("--out", required=True, type=Path, help="New JSON report")
+    parser.add_argument("--seconds", type=int, default=3, help="1..120 s per single-context group")
+    parser.add_argument("--dual-seconds", type=int, default=10, help="1..1800 s per two-worker group")
+    parser.add_argument("--only", choices=("core0", "core1", "dual", "combined", "all"), default="all",
+                        help="dual uses two contexts on masks 1 and 2, combined uses one on mask 3")
+    parser.add_argument("--mode", choices=("sync", "wait", "both"), default="sync",
+                        help="wait uses a nonblocking run followed by rknn_wait for each input")
+    parser.add_argument("--model-sha256", default=MODEL_SHA, help="Hash for a trusted local rebuild")
+    parser.add_argument("--vectors-sha256", default=VECTORS_SHA, help="Hash for extra local RGB inputs")
+    parser.add_argument("--onnx-sha256", default=ONNX_SHA, help="Hash of the trusted reference model")
+    args = parser.parse_args()
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, cancel)
+    validate(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, KeyError, TypeError, RuntimeError, zlib.error, KeyboardInterrupt) as problem:
+        sys.exit("Stopped: " + str(problem))

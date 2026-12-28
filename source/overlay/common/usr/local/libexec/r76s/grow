@@ -1,0 +1,77 @@
+#!/bin/bash
+# Grow only our own mounted root partition, never an adjacent disk or swap.
+set -euo pipefail
+export LC_ALL=C
+trap 'echo "Root expansion stopped on line $LINENO (exit $?)" >&2' ERR
+marker=/var/lib/r76s/expanded
+[[ -e $marker ]] && exit 0
+num=$(findmnt -nro MAJ:MIN --mountpoint / | awk '{print $1}')
+[[ $num =~ ^[0-9]+:[0-9]+$ ]]
+sys=$(readlink -e "/sys/dev/block/$num")
+[[ -e $sys/partition && $(cat "$sys/partition") == 2 ]] || exit 2
+dev=/dev/${sys##*/}
+parent=$(dirname "$sys")
+disk=/dev/${parent##*/}
+case "$disk" in /dev/mmcblk[0-9]|/dev/vd[a-z]|/dev/sd[a-z]|/dev/nvme[0-9]n[0-9]) ;; *) exit 2;; esac
+[[ $(blkid -s TYPE -o value "$dev") == ext4 ]]
+[[ $(blkid -s LABEL -o value "$dev") == R76S_ROOT ]]
+rootid=$(cat /etc/r76s/root-partuuid)
+[[ -n $rootid && $(blkid -s PARTUUID -o value "$dev") == "$rootid" ]]
+[[ $(cat "$sys/start") == 1081344 ]]
+udevadm settle --timeout=30
+[[ $(lsblk -nr -o TYPE "$disk" |grep -cx part) == 2 ]]
+[[ $(cat "$parent/queue/logical_block_size") == 512 ]]
+[[ $(cat "$parent/ro") == 0 && $(cat "$sys/ro") == 0 ]]
+boot=$(lsblk -pnr -o NAME,PARTN "$disk" |awk '$2 == 1 {print $1}')
+[[ -b $boot && $(blkid -s TYPE -o value "$boot") == vfat ]]
+[[ $(blkid -s LABEL -o value "$boot") == R76S_BOOT ]]
+[[ $(cat "$parent/${boot##*/}/start") == 32768 && $(cat "$parent/${boot##*/}/size") == 1048576 ]]
+bootid=$(blkid -s PARTUUID -o value "$boot")
+[[ -n $bootid && $bootid != "$rootid" ]]
+[[ $bootid == "$(awk '$2 == "/boot/firmware" {sub(/^PARTUUID=/,"",$1);print $1}' /etc/fstab)" ]]
+ids=$(lsblk -nr -o PARTUUID)
+if [[ $(grep -Fixc "$rootid" <<<"$ids") != 1 ]]; then
+    echo 'Expected a single root PARTUUID. Remove any duplicate boot media before retrying.' >&2
+    exit 1
+fi
+if [[ $(grep -Fixc "$bootid" <<<"$ids") != 1 ]]; then
+    echo 'Expected a single boot PARTUUID. Remove any duplicate boot media before retrying.' >&2
+    exit 1
+fi
+if bootnum=$(findmnt -nro MAJ:MIN --mountpoint /boot/firmware); then
+    [[ $bootnum == "$(cat "$parent/${boot##*/}/dev")" ]]
+fi
+health() {
+    [[ $(cat "/sys/fs/ext4/${sys##*/}/errors_count") == 0 ]]
+    [[ ,$(findmnt -nro OPTIONS --mountpoint /), == *,rw,* ]]
+}
+health
+available=$(( $(cat "$parent/size") - $(cat "$sys/start") - $(cat "$sys/size") ))
+if (( available > 4096 )); then
+    echo "Expanding $dev on $disk"
+    # growpart/sfdisk relocates the backup GPT and updates partition 2 in place.
+    growpart --fudge 2048 "$disk" 2
+    udevadm settle --timeout=20
+fi
+[[ $(blkid -s PARTUUID -o value "$dev") == "$rootid" ]]
+[[ $(cat "$sys/start") == 1081344 ]]
+sgdisk -v "$disk" |grep -F 'No problems found'
+resize2fs "$dev"
+sync -f /
+remain=$(( $(cat "$parent/size") - $(cat "$sys/start") - $(cat "$sys/size") ))
+(( remain >= 33 && remain <= 4096 ))
+# A tail too short for block-group metadata may be excluded by resize2fs.
+header=$(dumpe2fs -h "$dev")
+blocks=$(awk '/^Block count:/ {print $3}' <<<"$header")
+bsize=$(awk '/^Block size:/ {print $3}' <<<"$header")
+group=$(awk '/^Blocks per group:/ {print $4}' <<<"$header")
+[[ $blocks =~ ^[1-9][0-9]*$ && $bsize == 4096 && $group == 32768 ]]
+slack=$(( $(cat "$sys/size") * 512 - blocks * bsize ))
+(( slack >= 0 && slack < group * bsize ))
+health
+install -d /var/lib/r76s
+printf 'sectors=%s\nblocks=%s\nblock_size=%s\n' "$(cat "$sys/size")" "$blocks" "$bsize" > "$marker.tmp"
+sync "$marker.tmp"
+mv "$marker.tmp" "$marker"
+sync -f /var/lib/r76s
+df -h /

@@ -1,0 +1,16 @@
+#!/bin/bash
+# Add a self-contained validation fixture. Never install the host toolchain.
+set -euo pipefail
+root=${1:?offline image root}
+[[ $(realpath -e "$root") == "$root" && $root == /build/* && $root != /build/rootfs/* && -f $root/etc/debian_version ]]
+cd /repo
+tests/rknn-model-verify --vectors-only --data build/rknn-model
+(cd build/rknn-model; sha256sum --check --strict SHA256SUMS)
+echo "4b6cc575bedf8952b13db4b1190fa3b3d2ac213f00be774ff6ccd19d651970c0  $root/usr/local/lib/librknnrt.so" | sha256sum -c --strict
+dest=$root/usr/share/r76s/samples
+install -d "$dest"
+install -m644 build/rknn-model/r76s-stripes.{rknn,json,onnx} "$dest/"
+install -m644 build/rknn-model/SHA256SUMS "$dest/r76s-stripes.sha256"
+install -Dm755 scripts/rknn-model-check "$root/usr/local/sbin/r76s-rknn-model-check"
+(cd "$dest"; sha256sum --check --strict r76s-stripes.sha256)
+echo "PASS RKNN model, reference vectors and offline checker"

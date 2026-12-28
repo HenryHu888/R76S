@@ -1,0 +1,233 @@
+Subject: [PATCH] serial: 8250: drain Rockchip cyclic RX during sustained traffic
+
+Use a quarter-buffer callback as well as the existing idle timeout to
+drain the RX ring on the RK3576. Serialize the callback with the UART
+interrupt and stop accounting before releasing the channel.
+
+Require both channels and a successful initial submission before
+committing to DMA. Unwind partial setup for the interrupt fallback.
+Keep the changes local to the vendor kernel built for the R76S.
+
+diff --git a/drivers/tty/serial/8250/8250_dma.c b/drivers/tty/serial/8250/8250_dma.c
+--- a/drivers/tty/serial/8250/8250_dma.c
++++ b/drivers/tty/serial/8250/8250_dma.c
+@@ -53,7 +53,9 @@
+ 	struct dma_tx_state	state;
+ 	unsigned int		count = 0, cur_index = 0;
+ 
+-	dmaengine_tx_status(dma->rxchan, dma->rx_cookie, &state);
++	if (dmaengine_tx_status(dma->rxchan, dma->rx_cookie, &state) == DMA_ERROR ||
++	    state.residue > dma->rx_size)
++		return;
+ 	cur_index = dma->rx_size - state.residue;
+ 
+ 	if (cur_index == dma->rx_index)
+@@ -175,6 +177,12 @@
+ 	desc->callback_param = p;
+ 
+ 	dma->tx_cookie = dmaengine_submit(desc);
++	if (dma_submit_error(dma->tx_cookie)) {
++		ret = dma->tx_cookie;
++		dma->tx_running = 0;
++		dma->tx_size = 0;
++		goto err;
++	}
+ 
+ 	dma_sync_single_for_device(dma->txchan->device->dev, dma->tx_addr,
+ 				   UART_XMIT_SIZE, DMA_TO_DEVICE);
+@@ -226,9 +234,27 @@
+ 
+ #if defined(CONFIG_ARCH_ROCKCHIP) && defined(CONFIG_NO_GKI)
+ 
++/* Short H5 messages normally end in a UART RX timeout. Continuous traffic
++ * on the expansion port need not produce an idle gap. Consume the same
++ * cyclic buffer on period events as well, serialized with the timeout IRQ.
++ */
++static void rk8250_rx_period(void *param)
++{
++	struct uart_8250_port *p = param;
++	unsigned long flags;
++
++	uart_port_lock_irqsave(&p->port, &flags);
++	if (p->dma && p->dma->rx_running) {
++		__dma_rx_complete(p);
++		tty_flip_buffer_push(&p->port.state->port);
++	}
++	uart_port_unlock_irqrestore(&p->port, flags);
++}
++
+ int serial8250_rx_dma(struct uart_8250_port *p)
+ {
+ 	unsigned int rfl, i = 0, fcr = 0, cur_index = 0;
++	unsigned int tries = 64;
+ 	unsigned char buf[MAX_FIFO_SIZE];
+ 	struct uart_port	*port = &p->port;
+ 	struct tty_port		*tty_port = &p->port.state->port;
+@@ -238,12 +264,21 @@
+ 	fcr = UART_FCR_ENABLE_FIFO | UART_FCR_T_TRIG_10 | UART_FCR_R_TRIG_11;
+ 	serial_port_out(port, UART_FCR, fcr);
+ 
++	/* Never wait indefinitely under the port lock. Leave the FIFO in
++	 * place on a transient residue and retry at the next timeout.
++	 */
+ 	do {
+-		dmaengine_tx_status(dma->rxchan, dma->rx_cookie, &state);
++		if (!tries-- ||
++		    dmaengine_tx_status(dma->rxchan, dma->rx_cookie, &state) == DMA_ERROR ||
++		    state.residue > dma->rx_size) {
++			serial_port_out(port, UART_FCR, p->fcr);
++			return 0;
++		}
+ 		cur_index = dma->rx_size - state.residue;
+ 	} while (cur_index % dma->rxconf.src_maxburst);
+ 
+-	rfl = serial_port_in(port, UART_RFL_16550A);
++	rfl = min_t(unsigned int, serial_port_in(port, UART_RFL_16550A),
++		    ARRAY_SIZE(buf));
+ 	while (i < rfl)
+ 		buf[i++] = serial_port_in(port, UART_RX);
+ 
+@@ -264,19 +299,22 @@
+ 	struct dma_async_tx_descriptor	*desc;
+ 
+ 	desc = dmaengine_prep_dma_cyclic(dma->rxchan, dma->rx_addr,
+-					 dma->rx_size, dma->rx_size,
++					 dma->rx_size, dma->rx_size / 4,
+ 					 DMA_DEV_TO_MEM, DMA_PREP_INTERRUPT |
+ 					 DMA_CTRL_ACK);
+ 	if (!desc)
+ 		return -EBUSY;
+ 
++	desc->callback = rk8250_rx_period;
++	desc->callback_param = p;
++
++	dma->rx_cookie = dmaengine_submit(desc);
++	if (dma_submit_error(dma->rx_cookie))
++		return dma->rx_cookie;
++
++	dma->rx_index = 0;
+ 	dma->rx_running = 1;
+-	desc->callback = NULL;
+-	desc->callback_param = NULL;
+-
+-	dma->rx_cookie = dmaengine_submit(desc);
+ 	dma_async_issue_pending(dma->rxchan);
+-	dma->rx_index = 0;
+ 	return 0;
+ }
+ 
+@@ -372,7 +410,9 @@
+ 		goto release_rx;
+ 	}
+ 
+-	dmaengine_slave_config(dma->rxchan, &dma->rxconf);
++	ret = dmaengine_slave_config(dma->rxchan, &dma->rxconf);
++	if (ret)
++		goto release_rx;
+ 
+ 	/* RX buffer */
+ #if defined(CONFIG_ARCH_ROCKCHIP) && defined(CONFIG_NO_GKI)
+@@ -394,34 +434,49 @@
+ 	dma->txchan = dma_request_slave_channel_compat(mask,
+ 						       dma->fn, dma->tx_param,
+ 						       p->port.dev, "tx");
+-	if (dma->txchan) {
+-		dmaengine_slave_config(dma->txchan, &dma->txconf);
+-
+-		/* TX buffer */
+-		dma->tx_addr = dma_map_single(dma->txchan->device->dev,
+-						p->port.state->port.xmit_buf,
+-						UART_XMIT_SIZE,
+-						DMA_TO_DEVICE);
+-		if (dma_mapping_error(dma->txchan->device->dev, dma->tx_addr)) {
+-			dma_free_coherent(dma->rxchan->device->dev,
+-					  dma->rx_size, dma->rx_buf,
+-					  dma->rx_addr);
+-			dma_release_channel(dma->txchan);
+-			dma->txchan = NULL;
+-		}
+-
+-		dev_info_ratelimited(p->port.dev, "got rx and tx dma channels\n");
+-	} else {
+-		dev_info_ratelimited(p->port.dev, "got rx dma channels only\n");
+-	}
+-
+-#if defined(CONFIG_ARCH_ROCKCHIP) && defined(CONFIG_NO_GKI)
+-	/* start dma for rx*/
+-	serial8250_start_rx_dma(p);
+-#endif
++	if (!dma->txchan) {
++		ret = -ENODEV;
++		goto free_rx;
++	}
++	ret = dma_get_slave_caps(dma->txchan, &caps);
++	if (ret)
++		goto release_tx;
++	if (!caps.cmd_terminate) {
++		ret = -EINVAL;
++		goto release_tx;
++	}
++	ret = dmaengine_slave_config(dma->txchan, &dma->txconf);
++	if (ret)
++		goto release_tx;
++
++	dma->tx_addr = dma_map_single(dma->txchan->device->dev,
++				      p->port.state->port.xmit_buf,
++				      UART_XMIT_SIZE, DMA_TO_DEVICE);
++	if (dma_mapping_error(dma->txchan->device->dev, dma->tx_addr)) {
++		ret = -ENOMEM;
++		goto release_tx;
++	}
++
++#if defined(CONFIG_ARCH_ROCKCHIP) && defined(CONFIG_NO_GKI)
++	ret = serial8250_start_rx_dma(p);
++	if (ret) {
++		dma_unmap_single(dma->txchan->device->dev, dma->tx_addr,
++				 UART_XMIT_SIZE, DMA_TO_DEVICE);
++		goto release_tx;
++	}
++#endif
++	dev_info_ratelimited(p->port.dev, "got rx and tx dma channels\n");
+ 	return 0;
++release_tx:
++	dma_release_channel(dma->txchan);
++	dma->txchan = NULL;
++free_rx:
++	dma_free_coherent(dma->rxchan->device->dev, dma->rx_size,
++			  dma->rx_buf, dma->rx_addr);
++	dma->rx_buf = NULL;
+ release_rx:
+ 	dma_release_channel(dma->rxchan);
++	dma->rxchan = NULL;
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(serial8250_request_dma);
+@@ -429,19 +484,25 @@
+ void serial8250_release_dma(struct uart_8250_port *p)
+ {
+ 	struct uart_8250_dma *dma = p->dma;
++#if defined(CONFIG_ARCH_ROCKCHIP) && defined(CONFIG_NO_GKI)
++	unsigned long flags;
++#endif
+ 
+ 	if (!dma)
+ 		return;
+ 
+ 	/* Release RX resources */
++#if defined(CONFIG_ARCH_ROCKCHIP) && defined(CONFIG_NO_GKI)
++	uart_port_lock_irqsave(&p->port, &flags);
++	dma->rx_running = 0;
++	uart_port_unlock_irqrestore(&p->port, flags);
++#endif
+ 	dmaengine_terminate_sync(dma->rxchan);
+ 	dma_free_coherent(dma->rxchan->device->dev, dma->rx_size, dma->rx_buf,
+ 			  dma->rx_addr);
+ 	dma_release_channel(dma->rxchan);
+ 	dma->rxchan = NULL;
+-#if defined(CONFIG_ARCH_ROCKCHIP) && defined(CONFIG_NO_GKI)
+-	dma->rx_running = 0;
+-#endif
++	dma->rx_buf = NULL;
+ 
+ 	/* Release TX resources */
+ 	if (dma->txchan) {

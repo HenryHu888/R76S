@@ -1,0 +1,53 @@
+#!/usr/bin/python3
+"""Reproducibly port HDMI 2.0 to the R76S 6.18 tree and fix both ACR tables."""
+import hashlib,json,shutil,subprocess as sp,sys,tempfile
+from pathlib import Path
+if not __debug__:raise SystemExit('Run without -O')
+kernel,=sys.argv[1:]
+assert kernel in ('lts','bsp')
+patches=Path('/repo/build/rk3576-hdmi')
+def sha(f):
+    return hashlib.sha256(f.read_bytes()).hexdigest()
+for name,digest in {
+    "armbian-618.patch":"3670d888963f7f985fa422eae672ba1817a1b86a3a80fc2995bf5be87ba0f2eb",
+    "lts.patch":"539bcaf00093924876f90ae49c44cba17fd7ce04a187b92db212fc43cb68365d",
+    "bsp.patch":"356d6f3e69f8ab852138d8a48caf63e627329d8ed91c552186e6885cfa8c3189",
+    "cec.patch":"9e8224eab60fbcbb644defb60872dd280c1e1cc52674c8203464388c7c77b534",
+    "sources.json":"aaa39ae4a680c61337504601540879563df23c994d89f083f605bc3d9ceb2d5d",
+}.items():
+    assert sha(patches/name)==digest,name
+files={Path(p):v for p,v in json.loads((patches/'sources.json').read_text())[kernel].items()}
+assert all(f.is_file() and not f.is_symlink() and sha(f) in hashes for f,hashes in files.items()),"Unexpected HDMI source"
+apply=[]
+if kernel=="lts":
+    q=Path('/repo/work/src/rk3576-extra/rk3576/kernel/115-drm-bridge-dw-hdmi-qp-serialize-audio-with-phy.patch')
+    assert sha(q)=="595c9fdb391744070eed709d8e17bbb3f65279eee051c4587cdbc1557534a08e"
+    # The pinned Rockchip driver already has platform_set_drvdata. Keep
+    # that extra context when applying the 5th Armbian commit.
+    patch=(patches/'armbian-618.patch').read_text()
+    old=' \n-\treturn drm_connector_attach_encoder(connector, encoder);'
+    assert patch.count(old)==1
+    patch=patch.replace(old,' \n \tplatform_set_drvdata(pdev, hdmi);\n'+old)
+    apply.append(patch.replace('@@ -556,14 +544,22','@@ -556,16 +544,24'))
+apply.append((patches/(kernel+'.patch')).read_text())
+if kernel=="lts":
+    # A rebuild on the R9 tree starts from the reviewed HDMI 2.0 state.
+    if all(sha(f)==v[1] for f,v in files.items()):
+        apply=[]
+    apply.append((patches/'cec.patch').read_text())
+if not all(sha(f)==v[-1] for f,v in files.items()):
+    assert all(sha(f)==v[0] for f,v in files.items()) or (kernel=="lts" and all(sha(f)==v[1] for f,v in files.items())), "Mixed patch state, regenerate the source tree"
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp)
+        for f in files:
+            (root/f).parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(f,root/f)
+        for patch in apply:
+            sp.run(['git','apply','--whitespace=nowarn','-'],cwd=root,input=patch,text=True,check=True)
+        assert all(sha(root/f)==v[-1] for f,v in files.items()),"Unrecognized patch result"
+        for f in files:shutil.copyfile(root/f,f)
+for f,hashes in files.items():
+    expected=hashes[-1]
+    assert sha(f)==expected
+    print(expected,f)
+print('PASS',kernel,'HDMI patched source',len(files),'files')

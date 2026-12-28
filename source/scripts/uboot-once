@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Apply the R76S U-Boot 2026.10 one-shot patch in a verified source tree."""
+import argparse
+import hashlib
+from pathlib import Path
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--virt", action="store_true",
+                    help="inject the QEMU-only hardware fixture in an isolated uboot-virt tree")
+args = parser.parse_args()
+repo = Path(__file__).resolve().parents[1]
+src = repo/"build/r76s-boot-once"
+base = Path.cwd()
+if args.virt and base.name != "uboot-virt":
+    parser.error("--virt requires an isolated directory named uboot-virt")
+if not (base/"configs/nanopi-r76s-rk3576_defconfig").is_file():
+    parser.error("run from U-Boot 2026.10 before make defconfig")
+
+patch = (src/"u-boot-2026.10.patch").read_bytes()
+if args.virt:
+    patch = patch.replace(b"depends on ROCKCHIP_RK3576 && MMC && CLK && !WDT",
+                          b"depends on TARGET_QEMU_ARM_64BIT && VIRTIO_BLK")
+    platform = repo/"tests/uboot-once-virt.h"
+else:
+    platform = src/"rk3576.h"
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def apply_patch(temp, reverse):
+    subprocess.run(["patch", "-p1", "--batch", "--fuzz=0", "--no-backup-if-mismatch",
+                    "--reverse" if reverse else "--forward"],
+                   cwd=temp, input=patch, check=True, stdout=subprocess.PIPE)
+
+outputs = {}
+with tempfile.TemporaryDirectory(prefix="r76s-uboot-") as tmp:
+    temp = Path(tmp)
+    hashes = {}
+    for line in (src/"SHA256BASE").read_text().splitlines():
+        sha, name = line.split()
+        hashes[name] = sha
+        path = temp/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((base/name).read_bytes())
+    if not all(digest(temp/name) == sha for name, sha in hashes.items()):
+        apply_patch(temp, True)
+        for name, sha in hashes.items():
+            if digest(temp/name) != sha:
+                raise SystemExit("refusing non-baseline U-Boot source " + name)
+    apply_patch(temp, False)
+    outputs.update({name: (temp/name).read_bytes() for name in hashes})
+
+outputs.update({
+    "boot/r76s_once.c": (src/"r76s_once.c").read_bytes(),
+    "boot/r76s_once_platform.h": platform.read_bytes(),
+    "fs/fat/r76s_marker.inc": (src/"r76s_marker.inc").read_bytes(),
+    "include/r76s_once.h": (src/"r76s_once.h").read_bytes(),
+})
+for name, content in outputs.items():
+    path = base/name
+    if not path.is_file() or path.read_bytes() != content:
+        path.write_bytes(content)
+print("R76S one-shot sources ready for", "QEMU TEST ONLY" if args.virt else "RK3576")

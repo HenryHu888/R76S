@@ -1,0 +1,31 @@
+[Unit]
+Description=Checkpoint synchronized time for R76S without RTC backup power
+After=chrony.service
+ConditionPathExists=/usr/sbin/chronyd
+ConditionPathExists=!/usr/lib/systemd/system/systemd-timesyncd.service
+ConditionPathIsDirectory=/var/lib/systemd/timesync
+ConditionPathIsSymbolicLink=!/var/lib/systemd/timesync
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /usr/local/libexec/r76s/rtc-floor
+TimeoutStartSec=15s
+# A shutdown transaction can catch this short oneshot just after its timer fires.
+# Let a pending sample finish before chrony stops. Keep the hard stop for hangs.
+KillSignal=SIGCONT
+TimeoutStopSec=12s
+TimeoutStartFailureMode=kill
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectClock=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/systemd/timesync
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0022

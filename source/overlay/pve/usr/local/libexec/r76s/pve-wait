@@ -1,0 +1,20 @@
+#!/bin/bash
+# pmxcfs requires the node name to resolve to a non-loopback address. The first
+# lease is needed once; later boots can also start guests while the LAN is down.
+set -eu
+while true; do
+    if ! grep -q ' # r76s-lan$' /etc/hosts; then exit 0; fi
+    if ip -o -4 addr show dev vmbr0 scope global 2>/dev/null | grep -q 'inet '; then
+        exec /usr/local/libexec/r76s/pve-host
+    fi
+    if [[ -e /var/lib/r76s/pve-initialized ]] &&
+        awk '/ # r76s-lan$/ && $1 !~ /^127[.]/ {ok=1} END {exit !ok}' /etc/hosts; then
+        echo "LAN lease not ready. Using the previous node name mapping for local guests."
+        exit 0
+    fi
+    if [[ ! -e /run/r76s-waiting-for-lan ]]; then
+        echo 'R76S: Waiting for first DHCP lease on LAN (vmbr0) before starting PVE.' | tee /dev/console
+        touch /run/r76s-waiting-for-lan
+    fi
+    sleep 3
+done

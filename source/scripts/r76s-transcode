@@ -1,0 +1,164 @@
+#!/usr/bin/python3
+"""Measure H.264 to HEVC on RK3576 using MPP, with optional RGA scaling."""
+import argparse
+import datetime
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import runpy
+import shutil
+import signal
+import subprocess as sp
+import tempfile
+import time
+
+SAMPLE=120
+BIN="/usr/local/bin/ffmpeg-rk"
+PROBE="/usr/local/bin/ffprobe-rk"
+SAFE="/usr/local/sbin/r76s-bench"
+DEFAULT="1080p-720p"
+PRESETS={
+    # input size, fps, output size, encoder target, tmpfs headroom in MiB
+    DEFAULT:((1920,1080),30,(1280,720),"5M",512),
+    "4k-1080p":((3840,2160),60,(1920,1080),"10M",1536),
+    "4k":((3840,2160),60,(3840,2160),"32M",1536),
+}
+
+def require(ok,msg):
+    if not ok:
+        raise ValueError(msg)
+
+def plan(folder,frames,preset=DEFAULT):
+    require(240<=frames<=3600 and frames%SAMPLE==0,"frames must be a multiple of 120 from 240 to 3600")
+    require(preset in PRESETS,"unknown preset")
+    (w,h),rate,(ow,oh),target,_=PRESETS[preset]
+    source=folder/"fixture.mkv"
+    output=folder/"result.hevc"
+    shared=[BIN,"-hide_banner","-nostdin","-loglevel","error","-xerror","-abort_on","empty_output","-n"]
+    generate=shared+["-f","lavfi","-i",f"testsrc2=size={w}x{h}:rate={rate}","-frames:v",str(SAMPLE),
+        "-an","-c:v","libx264","-preset","ultrafast","-crf","19","-threads:v","4","-pix_fmt","yuv420p",
+        "-bf","0","-g",str(rate),str(source)]
+    scale=[] if (w,h)==(ow,oh) else ["-vf",f"scale_rkrga=w={ow}:h={oh}:format=nv12"]
+    transcode=shared+["-stream_loop",str(frames//SAMPLE-1),"-hwaccel","rkmpp","-hwaccel_output_format","drm_prime",
+        "-c:v","h264_rkmpp","-i",str(source),"-an"]+scale+[
+        "-fps_mode","passthrough","-frames:v",str(frames),"-c:v","hevc_rkmpp","-g",str(rate),"-b:v",target,
+        "-progress","pipe:1","-nostats","-f","hevc",str(output)]
+    probe=[PROBE,"-v","error","-count_frames","-select_streams","v:0","-show_entries",
+           "stream=codec_name,width,height,nb_read_frames","-of","json",str(output)]
+    content=shared+["-threads:v","4","-c:v","hevc","-i",str(output),"-an","-vf",
+                    "trim=end_frame=30,scale=160:90,signalstats,metadata=mode=print:file=-",
+                    "-f","null","-"]
+    return generate,transcode,probe,content
+
+def validate(progress,stream,frames,preset=DEFAULT):
+    values=re.findall(r"(?m)^frame=(\d+)$",progress)
+    require(values and int(values[-1])==frames and "progress=end" in progress,"incomplete encode")
+    streams=json.loads(stream)["streams"]
+    require(len(streams)==1,"one output video stream expected")
+    v=streams[0]
+    require((v["codec_name"],v["width"],v["height"],int(v["nb_read_frames"]))==("hevc",*PRESETS[preset][2],frames),
+            f"unexpected decoded output {v}")
+
+def picture(stats):
+    items=re.split(r"(?m)^frame:\s*",stats)[1:]
+    require(len(items)==30,"incomplete luma check")
+    movement=[]
+    for i,item in enumerate(items):
+        require(item.split(maxsplit=1)[0]==str(i),"non-sequential luma samples")
+        fields={k:float(v) for k,v in re.findall(r"(?m)^lavfi\.signalstats\.(Y\w+)=(\S+)$",item)}
+        require(0<=fields["YLOW"]<75 and 105<fields["YAVG"]<145 and 170<fields["YHIGH"]<=255,
+                f"incorrect luma distribution in frame {i}")
+        if i:
+            movement.append(fields["YDIF"])
+    require(all(0.02<x<20 for x in movement),"missing or excessive motion")
+    return {"sample_frames":len(items),"min_y_difference":min(movement),"max_y_difference":max(movement)}
+
+def run_guarded(command, safety, sensors, timeout, limit):
+    samples=[]
+    with tempfile.TemporaryFile(mode="w+",dir="/run") as log:
+        start=time.monotonic()
+        begin=resource.getrusage(resource.RUSAGE_CHILDREN)
+        proc=sp.Popen(command,stdin=sp.DEVNULL,stdout=log,stderr=sp.STDOUT,start_new_session=True,
+                      env=dict(os.environ,LC_ALL="C"))
+        try:
+            while True:
+                values=safety["temperatures"]()
+                require(sensors==set(values),"lost a temperature sensor")
+                peak=max(values.values())
+                require(peak<limit,f"thermal cutoff at {peak} C")
+                elapsed=time.monotonic()-start
+                require(elapsed<timeout,"timed out")
+                samples.append([round(elapsed,3),peak])
+                try:
+                    rc=proc.wait(0.5)
+                    break
+                except sp.TimeoutExpired:
+                    pass
+        finally:
+            safety["stop"](proc)
+        elapsed=time.monotonic()-start
+        used=resource.getrusage(resource.RUSAGE_CHILDREN)
+        log.seek(0)
+        text=log.read()
+        require(rc==0,"command failed: "+text[-1400:])
+        cpu=used.ru_utime+used.ru_stime-begin.ru_utime-begin.ru_stime
+        return text,elapsed,cpu,samples
+
+def run(folder,frames,preset=DEFAULT):
+    generate,convert,probe,content=plan(folder,frames,preset)
+    ids=Path("/proc/device-tree/compatible").read_bytes().split(b"\0")
+    require(b"rockchip,rk3576" in ids and set(ids)&{b"friendlyarm,nanopi-r76s",b"friendlyelec,nanopi-r76s"},
+            "R76S hardware required")
+    profile=re.search(r"\br76s\.profile=(turbo|bsp)\b",Path("/proc/cmdline").read_text())
+    require(profile,"this test requires turbo or bsp")
+    for node in ("/dev/mpp_service","/dev/rga"):
+        require(Path(node).is_char_device(),f"missing {node}")
+    for file in (BIN,PROBE,SAFE):
+        require(os.access(file,os.X_OK),f"missing {file}")
+    (w,h),rate,(ow,oh),target,space=PRESETS[preset]
+    require(shutil.disk_usage(folder).free>space*1024**2,f"need {space} MiB available in /run")
+    safety=runpy.run_path(SAFE)
+    guard=safety["temperatures"]()
+    limit=safety["LIMIT"]
+    require(max(guard.values())<limit,"too hot at start")
+    signal.signal(signal.SIGHUP,safety["cancel"])
+    signal.signal(signal.SIGTERM,safety["cancel"])
+    sensors=set(guard)
+    run_guarded(generate,safety,sensors,240,limit)
+    started=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    progress,elapsed,cpu,samples=run_guarded(convert,safety,sensors,600,limit)
+    stream,_,_,_=run_guarded(probe,safety,sensors,1200,limit)
+    validate(progress,stream,frames,preset)
+    checked=picture(run_guarded(content,safety,sensors,120,limit)[0])
+    scale=" -> scale_rkrga" if (w,h)!=(ow,oh) else ""
+    return dict(schema=2,profile=profile[1],kernel=os.uname().release,started_utc=started,
+                path=f"h264_rkmpp {w}x{h}{scale} -> hevc_rkmpp {ow}x{oh}",preset=preset,
+                source_fps=rate,target_bitrate=target,output_bytes=(folder/"result.hevc").stat().st_size,
+                decoded_luma=checked,
+                frames=frames,seconds=round(elapsed,4),frames_per_s=round(frames/elapsed,2),
+                mean_cpu_cores=round(cpu/elapsed,3),peak_c=max(v[1] for v in samples),
+                seconds_and_peak_c=samples,independent_decoded_frame_count=frames)
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preset",choices=PRESETS,default=DEFAULT,help="4k is 3840x2160, default 1080p-720p")
+    parser.add_argument("--frames",type=int,default=960,help="240–3600, multiple of 120")
+    parser.add_argument("--out",required=True,type=Path,help="new JSON file")
+    args=parser.parse_args()
+    require(os.geteuid()==0,"run as root")
+    require(args.out.parent.is_dir() and not args.out.exists(),"choose a new output file")
+    with tempfile.TemporaryDirectory(prefix="r76s-video.",dir="/run") as d:
+        result=run(Path(d),args.frames,args.preset)
+    with args.out.open("x") as f:
+        json.dump(result,f,indent=2)
+        f.write("\n")
+    print(result["path"])
+    print(result["frames"],"frames verified,",result["frames_per_s"],"fps,",
+          result["mean_cpu_cores"],"mean CPU cores,",result["peak_c"],"C peak")
+if __name__=="__main__":
+    try:
+        main()
+    except (ValueError,OSError,TypeError,KeyError,sp.SubprocessError) as exc:
+        raise SystemExit(f"Stopped: {exc}")

@@ -1,0 +1,52 @@
+{
+    "bsp": [
+        "1a341e216435204c0d8eeddbe6d93f4e8c252c9fd8e0ede4122f3d81211e7d74",
+        {
+            "main.c": [
+                "4262803857aeb0847e1bda55c524cd7dbfea24007a15ca1dad83350daaf50583",
+                "363d40917c5138333fcd3cc13aee76376674fd491f0be763d7fb0b652586a7af"
+            ],
+            "main.h": [
+                "4a29ad164b72db4bbab19483e1f03cff122f75d3f2564066048bedf0badc5dd8",
+                "e07ac29838d8fe54c975343986921df8e5deaeeb3396c3b3faca707b6217879b"
+            ],
+            "sdio.c": [
+                "7ca57603bd5b5f39cf449d771386d1c006a5942009fdc8329aa1ec3e0541667a",
+                "64d7e87265acbdb185bbec75d4d9a848f448b58a78e3a372a9f7b6872ba63268"
+            ],
+            "tx.c": [
+                "a26a7c98773b4d42aa02dd95ffefe2ebdc56f805ece68afc6a7706174a228787",
+                "7471f2f7a2d9f0a184d9de590df63f99f8d74c04117ea2042ace2f62d0284228"
+            ],
+            "tx.h": [
+                "326cd527b059b36611ed57e4cbaec95cb1d514e87bb54ac517a16240fc521e0b",
+                "69357afd9c6d62b82b369d255cda77476d86d8e4eeeb8b99976a738528a47a96"
+            ]
+        }
+    ],
+    "lts": [
+        "c48340136a40cdb8023f14b9023fd1b17eb4f9ceec5bbe1845da47d3f097966f",
+        {
+            "main.c": [
+                "33d7616a5d53a455169d2df20dd479f05cf1be42af15408165fc950b24b1341a",
+                "f47f27233bb16bb9834c805d310834fd52343765a22b1a18af20ecde99f978d9"
+            ],
+            "main.h": [
+                "f7681400b4762612a5382a762f1200def7312da3c45dc2000bd9d0cac7d709a4",
+                "4d559549e7387879959f6e400491e9552f7346f9f48c2e246c99362c74f59225"
+            ],
+            "sdio.c": [
+                "5eb952263b62add7b5214521cb117ebe2633c2a107cc77afbdf511b1f0320d8e",
+                "39111067c83b24072bd4235a83492be8a10c21475e5ad3434d5aa8d1a43f5f56"
+            ],
+            "tx.c": [
+                "edece77c0bbe6c41935e25ae5297889a5d74a9ebbda82ed4dbad462f65ff5528",
+                "a339153fdf0d74c14914e2d48a41179589511455bafecd753902e74f87251798"
+            ],
+            "tx.h": [
+                "b45a14387b6932b61f2443e722a739167ba8d8ae7b6fd035fd75b2d226971e23",
+                "ad7b2de39929a97461ef349f06ab02d1a13b5a8a8513644b2797c4dda4176f5f"
+            ]
+        }
+    ]
+}

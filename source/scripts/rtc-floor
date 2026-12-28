@@ -1,0 +1,60 @@
+#!/usr/bin/python3 -IB
+"""Checkpoint a bounded, synchronized UTC for systemd's next boot. No clock-setting operations."""
+import fcntl
+import math
+import os
+import runpy
+import secrets
+import sys
+
+
+def checkpoint(verify, cache, build, sample):
+    with verify["directory"](cache) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        before = verify["stamp"](fd)
+        floor = max(build, (before or 0) / 1e9)
+        now, sync = sample()
+        if not sync["trusted"]:
+            return "not synchronized"
+        if not (verify["FIRST"] <= floor <= now < min(verify["LIMIT"], floor + verify["WINDOW"])):
+            raise ValueError("clock outside plausible range")
+        # Bound was checked in tracking(). Round down, never ahead of the uncertainty interval.
+        target = math.floor(now - 2) * 10**9
+        if target <= max(before or 0, build * 1e9):
+            return "unchanged"
+        new = ".r76s-clock-" + secrets.token_hex(10)
+        out = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                      0o644, dir_fd=fd)
+        published = False
+        try:
+            os.utime(out, ns=(target, target))
+            os.fsync(out)
+            if verify["stamp"](fd, new) != target or verify["stamp"](fd) != before:
+                raise ValueError("clock file changed during checkpoint")
+            os.replace(new, "clock", src_dir_fd=fd, dst_dir_fd=fd)
+            published = True
+            os.fsync(fd)
+        finally:
+            os.close(out)
+            if not published:
+                os.unlink(new, dir_fd=fd)
+    return "saved"
+
+
+def main():
+    if len(sys.argv) != 1 or os.geteuid() != 0:
+        return 1
+    verify = runpy.run_path("/usr/local/sbin/r76s-rtc-verify")
+    try:
+        result = checkpoint(verify, verify["CACHE"], verify["build_stamp"](),
+                            lambda: verify["sync_status"](sandboxed=True))
+    except (ValueError, OSError, OverflowError):
+        print("Unable to save synchronized time checkpoint", file=sys.stderr)
+        return 1
+    if result != "saved":
+        print(result)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

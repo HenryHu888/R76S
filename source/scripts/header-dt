@@ -1,0 +1,73 @@
+#!/usr/bin/python3
+"""Compile exclusive FPC pin sets for all four boot profiles. Run in the kernel tree."""
+from pathlib import Path
+import subprocess
+import sys
+import os
+
+kernel=sys.argv[1]
+if kernel not in ("lts","bsp"):
+    raise SystemExit("Expected lts or bsp")
+dt=Path("arch/arm64/boot/dts/rockchip")
+names=["rk3576-nanopi-r76s"+s for s in ([""] if kernel=="bsp" else ["","-open","-stock"])]
+# GPIO4_A4 and GPIO4_A6 are shared by all three controllers. Keep the second
+# SPI chip-select and UART handshake pins out of this 8-pin connector.
+common="""
+&uart6 { status = "disabled"; };
+&i2c4 { status = "disabled"; };
+&spi3 { status = "disabled"; };
+"""
+modes={
+    "gpio":"",
+    "uart6":"""
+&uart6 {
+    pinctrl-0 = <&uart6m0_xfer>;
+    status = "okay";
+};
+""",
+    "i2c4":"""
+&i2c4 {
+    pinctrl-0 = <&i2c4m1_xfer>;
+    clock-frequency = <100000>;
+    status = "okay";
+};
+""",
+    "spi3":"""
+&spi3 {
+    pinctrl-0 = <&spi3m2_csn0 &spi3m2_pins>;
+    num-cs = <1>;
+    status = "okay";
+    spidev@0 {
+        compatible = "rockchip,spidev";
+        reg = <0>;
+        spi-max-frequency = <10000000>;
+        status = "okay";
+    };
+};
+"""
+}
+if kernel=="lts":
+    # Carry just the two Rockchip SPI userspace bindings from the BSP.
+    # No fabricated SPI peripherals and no change to any default device tree.
+    p=Path("drivers/spi/spidev.c")
+    src=p.read_text()
+    for tag,addition in (
+        ("static const struct spi_device_id spidev_spi_ids[] = {", '\t{ .name = "spidev" },'),
+        ("static const struct of_device_id spidev_dt_ids[] = {", '\t{ .compatible = "rockchip,spidev", .data = &spidev_of_check },')
+    ):
+        if src.count(tag)!=1:
+            raise ValueError("Unexpected spidev table")
+        if addition not in src:
+            src=src.replace(tag, tag+"\n"+addition)
+    if p.read_text()!=src:
+        p.write_text(src)
+targets=[]
+for name in names:
+    for mode, body in modes.items():
+        stem=name+"-header-"+mode
+        text='// SPDX-License-Identifier: (GPL-2.0+ OR MIT)\n#include "'+name+'.dts"\n'
+        text+='/ { r76s-header = "'+mode+'"; };\n'+common+body
+        (dt/(stem+".dts")).write_text(text)
+        targets.append("rockchip/"+stem+".dtb")
+subprocess.run(["make","-j4",*targets],check=True,env=dict(os.environ,ARCH="arm64"))
+print(kernel,len(targets),"additional FPC configurations compiled")

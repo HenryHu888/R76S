@@ -1,0 +1,117 @@
+{
+  "files": {
+    "arch/arm64/boot/dts/rockchip/rk3576-nanopi-r76s.dts": [
+      "466b872e215f995aebc28eba12a27ca949ef465675fc3d84476bbd8cbb89fae3",
+      "9c3341aae0720e4c2839c6ce206031b76280c5af5945a3a340fd6e27a2394887"
+    ],
+    "drivers/iommu/Makefile": [
+      "c31df0921e9ba2a975d146925bcc390e3f5243c2c9cd95a94b5b8d429654b78b",
+      "db53d7a71bc559132b4f3745f4a9ba2472fb457aefd6ccda67352daef1fa3c93"
+    ],
+    "drivers/iommu/rockchip-iommu-npu.c": [
+      null,
+      "10660a9d2a37c662b6a5c3532ed2b7faa0c4aef614dd9d949eed3f99a2f85ec2"
+    ],
+    "drivers/iommu/rockchip-iommu-npu.h": [
+      null,
+      "3e2d86295725cafcc318a069d2ec8f2eea605f22cb59fe2ecae73dc569b41d64"
+    ],
+    "drivers/iommu/rockchip-iommu.c": [
+      "00998853f9ab3dfda82ed85d3c2b0dd23a3715b6a3d8f6c8641a61d93490d3d6",
+      "718ad0ee59d8de604bec093dfe3f5d2b2c9d6ec4448b7e4a46fb5990b35c2a1a"
+    ],
+    "drivers/rknpu/rknpu_debugger.c": [
+      "df0d6010083fe1c01fa51bb6de84781c2c4f8379009a0e69a33f315b2fb76418",
+      "a6dee7ea5a65310e37ed74a7709a218a0258ec818fba50f7e57d1322796022ab"
+    ],
+    "drivers/rknpu/rknpu_drv.c": [
+      "4404a239e053798f22e71d3d161e4ab3be52e06f2bea9054c8b3d7d5e11193d3",
+      "9fef65639105ddf3a399463ca9dc4e83c67d6c025a86d765a204cabfb0f4e576"
+    ],
+    "drivers/rknpu/rknpu_gem.c": [
+      "e968150011c8d2ac49c412b5f8850f9c0944c5a121243906bec02fa2de14519b",
+      "e946c7ff866498c9b5887de0c092b67618036f6bb7f64ee8f1df3b5a645f2044"
+    ],
+    "drivers/rknpu/rknpu_job.c": [
+      "bcd04bb4c5e671924d610ff5f1caad63f802917611d44fb24ef91086dd18cd6c",
+      "81fba59784f784a6c2d647afd4c2ed1c4266bb7c47a78feb4a0fafaffe2960d2"
+    ],
+    "drivers/rknpu/rknpu_reset.c": [
+      "b1aa3c727e487fef56e0ae25feb5e4651ba9a0f7f393d4cff061c2972824bf47",
+      "c0cd337ab62b026ac29130437388946e851363a77bf9a20d42e9e32018e24694"
+    ],
+    "include/soc/rockchip/rockchip_iommu.h": [
+      "fea6f31732b5c6c06f5d03f688f716fd968d76fc8425646264ca7f3d7cbc563e",
+      "3693c16b3d4e3e02b0af4c482c9e39d1877a40e4880a5d01d978f784e7a9cb1c"
+    ]
+  },
+  "upgrades": {
+    "bsp-v1-upgrade.patch": {
+      "sha256": "9dffa668f10a2df475ecac06f5ce26b5a355032c70946efdb26f4e2cb02702bc",
+      "from": {
+        "drivers/iommu/rockchip-iommu.c": "a42106179fe63f61be3d5a0e14dcb350ae198fc7fcdcc8b16c068f2d3776816f",
+        "drivers/rknpu/rknpu_drv.c": "f8fd4f970bb22e427fa54eab309f310c0a3c9fe57785a889c22afdfdfb30054f"
+      }
+    },
+    "bsp-v2-upgrade.patch": {
+      "sha256": "0ff19caa09121de9cd9f46ea818c1ac2a657bd4be9d33134136b1f5238c3d847",
+      "from": {
+        "drivers/iommu/rockchip-iommu.c": "29e9eee801ba98ce8b04776ac8e5fb22ff5c3aa0e76ebb8b29b53c084d7046c5"
+      }
+    }
+  },
+  "queue": {
+    "sha256": "62d6332f23ef5bf74c8c959a8f67019e6e7012155d1b17a3d0c95d9eb2ffb79d",
+    "files": {
+      "drivers/rknpu/include/rknpu_drv.h": [
+        "4b5cb9f1c173ad94f5740689837cbc7a813c6ebccf6b7f3ee616c42fe8dcd15d",
+        "98311bb87670c3229876aeb1f14337c1cdaa479b6cba129a6e18f440e8f7516f"
+      ],
+      "drivers/rknpu/include/rknpu_fence.h": [
+        "beeb1729370425862b7fbb95e89177a7fe9fffef2620771faba6a2974a6f53d3",
+        "2b0def9859248c4577ec3a4d9f744e5bd18a948dbb4641061f9ee4d3faf1da19"
+      ],
+      "drivers/rknpu/include/rknpu_job.h": [
+        "1b74885e5f03b2838b24d9e93034a5a4f7d140081916e219153fffa8974a62fd",
+        "7969e8bef9cdf352aad5e2556800038e475ed626044c88fb54037276d900fceb"
+      ],
+      "drivers/rknpu/include/rknpu_reset.h": [
+        "34b7c852b564b59202178123d7625ab5097e21181eb37bcbaa6ad14bccb68dde",
+        "d85a264e1765e7c3bbc39ad59abb67c8a7a5a604b10cb9b40a17f1c42187e08a"
+      ],
+      "drivers/rknpu/rknpu_drv.c": [
+        "9fef65639105ddf3a399463ca9dc4e83c67d6c025a86d765a204cabfb0f4e576",
+        "c07164953d138cecd3341ddfe85a61b402f6f9c3f4ffc889cc23bc4d6fc95b46"
+      ],
+      "drivers/rknpu/rknpu_fence.c": [
+        "cc788fff64c2125d99306cadb2197a732361dc6b4744e1a0b03f4c63c1835cd0",
+        "fe895cfa96a4515662d09b3a8ed901f1b6a92fa5eb48d15fbd2745a0c92af7b0"
+      ],
+      "drivers/rknpu/rknpu_gem.c": [
+        "e946c7ff866498c9b5887de0c092b67618036f6bb7f64ee8f1df3b5a645f2044",
+        "c8c7af0c0882def33d374b7715a34bba73a5c4d2de8f9b06d170d6b686900111"
+      ],
+      "drivers/rknpu/rknpu_job.c": [
+        "81fba59784f784a6c2d647afd4c2ed1c4266bb7c47a78feb4a0fafaffe2960d2",
+        "3725a2a2ea67baf0087193c8bd56a06bbf354b8bfbae8e7f7890b52b3ecf2f62"
+      ],
+      "drivers/rknpu/rknpu_reset.c": [
+        "c0cd337ab62b026ac29130437388946e851363a77bf9a20d42e9e32018e24694",
+        "32a1388d892bca9d841da5511b0043c1963c3793be4696268cf1dd4e2b3e94d5"
+      ]
+    }
+  },
+  "suspend": {
+    "sha256": "8e989762572a9658450e36acdf4986f6d7690846a4866d87e3ca5199b48d2ed0",
+    "files": {
+      "drivers/iommu/rockchip-iommu.c": [
+        "718ad0ee59d8de604bec093dfe3f5d2b2c9d6ec4448b7e4a46fb5990b35c2a1a",
+        "66599e2a8a7d353b5ef20414202d88f683872f8d9cf11410c6a302b8afe31dc2"
+      ],
+      "drivers/rknpu/rknpu_drv.c": [
+        "c07164953d138cecd3341ddfe85a61b402f6f9c3f4ffc889cc23bc4d6fc95b46",
+        "e2e869d309f39241d6cfe1e0d5fc036dbd71504228a1e82e33afda6000da45dd"
+      ]
+    }
+  }
+}

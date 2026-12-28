@@ -1,0 +1,185 @@
+#!/usr/bin/python3 -I
+"""Read-only PCI DMA isolation and host-use checks. Never detaches a device."""
+import argparse
+import json
+from pathlib import Path
+import re
+import subprocess as sp
+import sys
+
+BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
+PORTS = {"lan": {"22000000.pcie", "2a200000.pcie"},
+         "wan": {"22400000.pcie", "2a210000.pcie"}}
+ROOT = Path("/")
+UNSAFE_OPTIONS = {
+    "vfio.enable_unsafe_noiommu_mode": "unsafe-enable_unsafe_noiommu_mode",
+    "vfio_iommu_type1.allow_unsafe_interrupts": "unsafe-allow_unsafe_interrupts",
+    "iommufd.allow_unsafe_interrupts": "unsafe-iommufd-allow_unsafe_interrupts",
+}
+DISABLED = {"0", "n", "no", "off", "false"}
+ENABLED = {"1", "y", "yes", "on", "true"}
+
+
+def read(path):
+    try:
+        return path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return ""
+
+
+def link(path):
+    if not path.is_symlink():
+        return None
+    return path.resolve(strict=True)
+
+
+def network_state():
+    def call(*args):
+        data = sp.check_output(["/usr/sbin/ip", "-j", *args], timeout=10)
+        return json.loads(data)
+    state = {}
+    for dev in call("address", "show"):
+        state[dev["ifname"]] = {"up": "UP" in dev["flags"],
+                                "addresses": bool(dev.get("addr_info")),
+                                "master": dev.get("master"), "routes": False}
+    for v in ("-4", "-6"):
+        for route in call(v, "route", "show", "table", "all"):
+            devices = [route.get("dev")] + [x.get("dev") for x in route.get("nexthops", [])]
+            for name in devices:
+                if name in state:
+                    state[name]["routes"] = True
+    return state
+
+
+def boot_policy(cmdline):
+    # Include options for backends not yet loaded. Keep only fixed reason
+    # strings in the report, never the command line or its arguments.
+    reasons = set()
+    if not cmdline.strip():
+        reasons.add("unknown-boot-policy")
+    for token in cmdline.split():
+        key, _, raw = token.strip('"').partition("=")
+        key = key.replace("-", "_")
+        value = raw.strip('"').lower()
+        if key in UNSAFE_OPTIONS and value not in DISABLED:
+            reasons.add(UNSAFE_OPTIONS[key])
+        if (key == "pcie_acs_override" or
+                (key == "pci" and any(s.partition("=")[0] in {"config_acs", "disable_acs_redir"}
+                                      for s in value.split(",")))):
+            reasons.add("acs-override")
+        if ((key == "iommu" and {"pt", "off"} & set(value.split(","))) or
+                (key == "iommu.passthrough" and value not in DISABLED) or
+                (key == "iommu.strict" and value not in ENABLED)):
+            reasons.add("non-strict-boot-policy")
+    return reasons
+
+
+def policy(root):
+    reasons = boot_policy(read(root / "proc/cmdline"))
+    # Type1 and IOMMUFD maintain independent interrupt policy switches.
+    # CONFIG_VFIO_NOIOMMU=n removes the vfio option altogether.
+    for name, reason in UNSAFE_OPTIONS.items():
+        module, key = name.split(".")
+        directory = root / "sys/module" / module
+        path = directory / "parameters" / key
+        if path.exists():
+            if read(path).lower() not in DISABLED:
+                reasons.add(reason)
+        elif module != "vfio" and directory.is_dir():
+            reasons.add("unknown-interrupt-policy-" + module)
+    return sorted(reasons)
+
+
+def inspect(dev, network, root=ROOT):
+    bdf = dev.name
+    path = dev.resolve(strict=True)
+    driver = link(path / "driver")
+    driver = driver.name if driver else None
+    names = sorted(n.name for n in (path / "net").glob("*"))
+    vendor, model = (read(path / s) for s in ("vendor", "device"))
+    kind = read(path / "class")
+    if not all(re.fullmatch(r"0x[0-9a-f]{4}", s) for s in (vendor, model)) or not re.fullmatch(r"0x[0-9a-f]{6}", kind):
+        raise ValueError("incomplete PCI identity")
+    ports = sorted(n for n, ids in PORTS.items() if ids.intersection(path.parts))
+    reasons = policy(root)
+    if "lan" in ports or "lan" in names or "vmbr0" in names:
+        reasons.append("protected-management-port")
+    if kind.startswith("0x06"):
+        reasons.append("bridge-or-host-controller")
+    if kind.startswith("0x01"):
+        reasons.append("storage-controller-requires-offline-review")
+    if (vendor, model) == ("0x10ec", "0x8125") and ports != ["wan"] and "lan" not in ports:
+        reasons.append("unidentified-r76s-port")
+    if kind.startswith("0x02") and not names and driver != "vfio-pci":
+        reasons.append("network-ownership-unknown")
+    for name in names:
+        iface = network.get(name)
+        if not iface or link(root / "sys/class/net" / name / "device") != path:
+            reasons.append("unknown-interface-" + name)
+            continue
+        if iface["master"] == "vmbr0":
+            reasons.append("protected-management-bridge")
+        if iface["master"] or any((path / "net" / name).glob("upper_*")):
+            reasons.append("host-network-member-" + name)
+        if iface["up"] or iface["addresses"] or iface["routes"]:
+            reasons.append("host-network-active-" + name)
+    group = link(path / "iommu_group")
+    group_id, dtype, members = None, None, []
+    if group is None:
+        reasons.append("no-iommu-group")
+    else:
+        group_id = group.name
+        if not group_id.isdecimal() or group.parent != (root / "sys/kernel/iommu_groups").resolve(strict=True):
+            reasons.append("unrecognised-iommu-group")
+        dtype = read(group / "type")
+        if dtype != "DMA":
+            reasons.append("not-strict-dma")
+        members = sorted(f.name for f in (group / "devices").iterdir())
+        if members != [bdf] or link(group / "devices" / bdf) != path:
+            reasons.append("not-a-singleton-group")
+        if link(path / "iommu") is None:
+            reasons.append("no-iommu-provider")
+    if driver == "vfio-pci" and group_id and not (root / "dev/vfio" / group_id).is_char_device():
+        reasons.append("vfio-group-device-unavailable")
+    if driver and driver != "vfio-pci" and not names:
+        reasons.append("host-driver-needs-review")
+    verdict = "blocked" if reasons else ("vfio-bound" if driver == "vfio-pci" else "candidate")
+    return dict(bdf=bdf, pci_id=vendor[2:] + ":" + model[2:], pci_class=kind, driver=driver, ports=ports,
+                interfaces=names, group=group_id, domain=dtype, members=members, verdict=verdict,
+                reasons=reasons, guest_dma_tested=False)
+
+
+def scan(selected, network, root=ROOT):
+    if selected and selected not in PORTS and not BDF.fullmatch(selected):
+        raise ValueError("use lan, wan or a full lower-case PCI address")
+    result = []
+    for dev in sorted((root / "sys/bus/pci/devices").iterdir()):
+        if not BDF.fullmatch(dev.name):
+            continue
+        if selected and selected not in PORTS and selected != dev.name:
+            continue
+        row = inspect(dev, network, root)
+        if selected in PORTS and selected not in row["interfaces"] + row["ports"]:
+            continue
+        if selected in PORTS and row["pci_class"].startswith("0x06"):
+            continue
+        result.append(row)
+    if selected and len(result) != 1:
+        raise ValueError("expected exactly one PCI function for " + selected)
+    return result
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    cli.add_argument("--device", help="lan, wan or DDDD:BB:SS.F")
+    args = cli.parse_args()
+    try:
+        rows = scan(args.device, network_state())
+    except (OSError, ValueError, KeyError, RuntimeError, sp.SubprocessError) as e:
+        sys.exit("PCI preflight unavailable: " + str(e))
+    print(json.dumps({"read_only": True, "devices": rows}, indent=2))
+    return 2 if args.device and rows[0]["verdict"] == "blocked" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

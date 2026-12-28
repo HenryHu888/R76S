@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+# Only protect host INPUT. Guest frames traverse the bridge FORWARD path.
+for p in wan vmbr1; do
+    if [ -f "/proc/sys/net/ipv6/conf/$p/disable_ipv6" ]; then
+        echo 1 >"/proc/sys/net/ipv6/conf/$p/disable_ipv6"
+    fi
+    if [ -f "/proc/sys/net/ipv4/conf/$p/arp_ignore" ]; then
+        echo 8 >"/proc/sys/net/ipv4/conf/$p/arp_ignore"
+    fi
+done
+nft -f - <<'RULES'
+add table inet r76s_host
+flush table inet r76s_host
+add chain inet r76s_host input { type filter hook input priority -20; policy accept; }
+add rule inet r76s_host input iifname { "wan", "vmbr1" } counter drop
+add table bridge r76s_host
+flush table bridge r76s_host
+add chain bridge r76s_host input { type filter hook input priority -200; policy accept; }
+add rule bridge r76s_host input meta ibrname "vmbr1" ether type { ip, ip6, arp } counter drop
+RULES

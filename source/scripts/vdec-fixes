@@ -1,0 +1,59 @@
+#!/usr/bin/python3
+"""Apply the reviewed RK3576 VDPU383 series to the patched Cooluc LTS kernel."""
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+BASE = Path(__file__).resolve().parents[1] / "build/rk3576-vdec"
+INPUTS = {
+    "01-warmup.patch": "6f465be72b7b17089ee9cd11fb859108af929e86272b7c769281372b5d3fa35c",
+    "02-cache.patch": "3201e317370abedd965de844196aa7a4e26e4e5fafb5e45d6946640d57d4559d",
+    "03-rps.patch": "1b419de68fa20a62205973dfa688466e26d1582696ab470011a1270fc98e1b5a",
+    "sources.json": "7e65205474b37a982def7682311f8f45e97dd99380d6167bcd38ab91d103673a",
+}
+
+
+def sha(path):
+    if not path.is_file() or path.is_symlink():
+        raise SystemExit(f"Missing or symlinked VDPU input {path}")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def main():
+    if sys.argv[1:] not in ([], ["lts"]):
+        raise SystemExit("Run vdec-fixes only in the patched LTS kernel tree")
+    for name, digest in INPUTS.items():
+        if sha(BASE / name) != digest:
+            raise SystemExit(f"Unexpected patch set content in {name}")
+    files = {Path(k): v for k, v in json.loads((BASE / "sources.json").read_bytes()).items()}
+    current = {f: sha(f) for f in files}
+    if not all(current[f] == pair[1] for f, pair in files.items()):
+        for f, pair in files.items():
+            if current[f] != pair[0]:
+                raise SystemExit(f"Unrecognized or partially patched VDPU source {f}: {current[f]}")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for f in files:
+                (root / f).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(f, root / f)
+            for patch in [BASE / p for p in INPUTS if p.endswith(".patch")]:
+                subprocess.run(["git", "apply", "--whitespace=error", patch], cwd=root, check=True)
+            for f, pair in files.items():
+                if sha(root / f) != pair[1] or sha(f) != pair[0]:
+                    raise SystemExit(f"Staged source verification failed for {f}")
+            for f in files:
+                shutil.copyfile(root / f, f)
+    for f, pair in files.items():
+        if sha(f) != pair[1]:
+            raise SystemExit(f"Post-patch verification failed for {f}")
+        print(pair[1], f)
+    print("PASS RK3576 VDPU383 resume IDR, reference cache and HEVC RPS")
+
+
+if __name__ == "__main__":
+    main()

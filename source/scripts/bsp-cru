@@ -1,0 +1,27 @@
+#!/usr/bin/python3
+"""Use correct physical reset indices for the RK3576 BSP's direct-index driver.
+PMU1CRU_SOFTRST_CON05 is at 0x27220a14, see RK3576 TRM V1.2 part 1 p.264.
+"""
+from pathlib import Path
+import hashlib,re
+if not __debug__: raise SystemExit("Run without Python optimization")
+src=Path("include/dt-bindings/clock/rockchip,rk3576-cru.h")
+lock="1793f4358d3c269cc5c64016f10584fbc3420f4ceba83a0178ebb88c4598df63"
+bits={"SRST_I2C0":(524371,2),"SRST_S_UART1":(525373,5),"SRST_P_UART1":(525374,6)}
+masks={int(a,16):int(b,16) for a,b,_ in (s.split() for s in Path("/repo/config/rk3576-cru.tsv").read_text().splitlines())}
+def revise(data,revert):
+    for name,(stock,bit) in bits.items():
+        assert masks[0x27220a14] & (1<<bit)
+        direct=(0x27220a14-0x27200a00)//4*16+bit
+        orig,new=(direct,stock) if revert else (stock,direct)
+        data,num=re.subn(r"(?m)^(#define\s+"+name+r"[ \t]+)"+str(orig)+r"$",lambda m:m[1]+str(new),data)
+        assert num==1, name+" unexpected binding"
+    return data
+current=src.read_text()
+digest=lambda s:hashlib.sha256(s.encode()).hexdigest()
+before=current if digest(current)==lock else revise(current,True)
+assert digest(before)==lock,"BSP source changed. Recheck the clock binding."
+after=revise(before,False)
+assert revise(after,True)==before and current in (before,after)
+if after!=current:src.write_text(after)
+print("PASS RK3576 PMU1CRU_CON05 physical reset bits 2 I2C0, 5/6 UART1",digest(after))

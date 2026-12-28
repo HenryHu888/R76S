@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+root=${1:?offline image root}
+[[ $(realpath -e "$root") == "$root" && $root == /build/* && $root != /build/rootfs/* && -f $root/etc/debian_version ]]
+stage=/build/r13-onnx/gpu-verify/stage
+(cd "$stage"; sha256sum -c --strict SHA256SUMS)
+(cd /repo; sha256sum -c --strict "$stage/INPUTS.sha256")
+test -s "$root/usr/share/vulkan/icd.d/panfrost_icd.json"
+test -s "$root/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+for lib in libvulkan.so.1 libvulkan_panfrost.so libGLESv2.so.2 libEGL.so.1; do
+    test -s "$root/usr/lib/aarch64-linux-gnu/$lib"
+done
+install -Dm755 "$stage/gpu-verify-run" "$root/usr/local/libexec/r76s/gpu-verify-run"
+install -Dm755 "$stage/r76s-gpu-verify" "$root/usr/local/sbin/r76s-gpu-verify"
+echo 'PASS headless Mesa GPU checker installed without build dependencies'

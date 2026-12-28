@@ -1,0 +1,14 @@
+[Unit]
+Description=Enroll the R76S owner from local boot media once
+ConditionPathExists=/etc/r76s/unenrolled
+After=local-fs.target boot-firmware.mount
+Before=ssh.service pve-cluster.service r76s-pve-init.service getty@tty1.service serial-getty@ttyS0.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/r76s/first-login seed
+UMask=0077
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

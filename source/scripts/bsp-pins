@@ -1,0 +1,67 @@
+#!/usr/bin/python3
+"""Match R76S pin routing to the Cooluc board and add independent thermal requests."""
+from pathlib import Path
+import hashlib
+
+if not __debug__:raise SystemExit("Run without -O")
+board=Path("arch/arm64/boot/dts/rockchip/rk3576-nanopi-r76s.dts")
+pins="""
+/* R76S 2411 eMMC, M.2 Key E SDIO and UART5. Keep the BSP SDHCI timing. */
+&sdhci {
+	pinctrl-names = "default";
+	pinctrl-0 = <&emmc_rstnout &emmc_bus8 &emmc_clk &emmc_cmd &emmc_strb>;
+};
+
+&sdio {
+	vmmc-supply = <&vcc_3v3_s3>;
+	wakeup-source;
+
+	rtl8822cs@1 {
+		interrupt-parent = <&gpio0>;
+		interrupts = <RK_PB0 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "host-wake";
+		pinctrl-names = "default";
+		pinctrl-0 = <&wifi_host_wake_irq>;
+	};
+};
+
+&pinctrl {
+	r76s-bluetooth {
+		r76s_bt_enable: bt-reg-on-h {
+			rockchip,pins = <3 RK_PC7 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+
+		r76s_bt_rxwake: bt-wake-host-h {
+			rockchip,pins = <0 RK_PB1 RK_FUNC_GPIO &pcfg_pull_down>;
+		};
+
+		r76s_bt_txwake: host-wake-bt-h {
+			rockchip,pins = <3 RK_PD0 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+	};
+};
+
+&uart5 {
+	dma-names = "tx", "rx";
+	uart-has-rtscts;
+
+	bluetooth {
+		pinctrl-names = "default";
+		pinctrl-0 = <&r76s_bt_rxwake &r76s_bt_txwake &r76s_bt_enable>;
+	};
+};
+
+&uart6 {
+	dma-names = "tx", "rx";
+};
+"""
+thermal=Path("/repo/build/rk3576-thermal/bsp.dtsi").read_bytes()
+assert hashlib.sha256(thermal).hexdigest()=="26fdee481659919ef53b1974af3f4b9721a4444f841b821bc47065c602d30be2"
+pins+=thermal.decode()
+d=board.read_bytes()
+assert hashlib.sha256(d.removesuffix(pins.encode())).hexdigest()=="767d420d33269583f9c0b3f25e168dd59b273be47e6d08d98315976490041971"
+if not d.endswith(pins.encode()):
+    board.write_bytes(d+pins.encode())
+assert board.read_text().count(pins)==1
+print("PASS R76S BSP eMMC pinctrl, SDIO 3.3 V supply, GPIO0_B0 wake IRQ, three Bluetooth pin states, UART5 and UART6 DMA")
+print("PASS BSP thermal maps, retained shared little CPU controls, big CPU, GPU and NPU hot spots")

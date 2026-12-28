@@ -1,0 +1,20 @@
+#!/bin/bash
+# Isolate mounts before building in a private copy of the Debian master.
+set -euo pipefail
+if [[ ! -v R76S_ORT_NS ]]; then
+    export R76S_ORT_NS=1
+    exec unshare --mount --uts --pid --fork --kill-child --mount-proc "$0" "$@"
+fi
+root=${1:?build root}
+shift
+[[ $root == /build/r13-onnx/.build.*/root && -f $root/usr/sbin/policy-rc.d ]]
+mount --make-rprivate /
+mount -t proc proc "$root/proc"
+mount --bind /sys "$root/sys"
+mount -o remount,bind,ro "$root/sys"
+mount --bind /dev "$root/dev"
+mount -t devpts devpts "$root/dev/pts" -o newinstance,ptmxmode=0666,mode=620,gid=5
+mount -t tmpfs tmpfs "$root/run"
+mkdir -p "$root/run/lock"
+exec chroot "$root" /usr/bin/env -i DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8 \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root SYSTEMD_OFFLINE=1 "$@"

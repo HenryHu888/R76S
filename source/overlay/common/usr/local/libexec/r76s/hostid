@@ -1,0 +1,29 @@
+#!/bin/sh
+# Interrupted first boots must never leave the final host ID half written.
+set -eu
+umask 077
+# systemd and an administrator may retry at the same time. Lock in /run
+# so that the /etc rename stays atomic and never changes the lock inode.
+exec 9>/run/r76s-hostid.lock
+flock -x 9
+path=/etc/hostid
+[ ! -L "$path" ] || exit 1
+if [ -e "$path" ]; then
+    [ -f "$path" ] || exit 1
+    if [ -s "$path" ]; then
+        [ "$(stat -c %s "$path")" = 4 ]
+        # An existing pool's identity must never be replaced automatically.
+        [ "$(od -An -tx4 "$path" | tr -d '[:space:]')" != 00000000 ]
+        exit
+    fi
+fi
+dir=$(mktemp -d /etc/.r76s-hostid.XXXXXXXX)
+trap 'if [ -f "$dir/id" ]; then unlink "$dir/id"; fi; rmdir "$dir"' EXIT
+/usr/sbin/zgenhostid -o "$dir/id"
+[ "$(stat -c %s "$dir/id")" = 4 ]
+[ "$(od -An -tx4 "$dir/id" | tr -d '[:space:]')" != 00000000 ]
+chmod 0644 "$dir/id"
+sync -f "$dir/id"
+[ ! -L "$path" ] && [ ! -s "$path" ] || exit 1
+mv -T "$dir/id" "$path"
+sync -f "$path"

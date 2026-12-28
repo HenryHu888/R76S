@@ -1,0 +1,38 @@
+#!/bin/bash
+# Optional host functionality. No new DHCP listener, routing protocol, VPN,
+# external network or filesystem share is configured by the installation.
+set -euo pipefail
+e=${1:?edition}
+[[ $e == pve || $e == debian ]]
+/repo/scripts/in-root "$e" /bin/bash -se -- "$e" <<'ROOT'
+set -euo pipefail
+test -x /usr/sbin/policy-rc.d
+apt-get update -o APT::Update::Error-Mode=any -o Acquire::Retries=3
+extra=(virtiofsd f2fs-tools wireguard-tools numactl thin-provisioning-tools)
+if [[ $1 == pve ]]; then
+    extra+=(dnsmasq frr-pythontools skopeo openvswitch-switch proxmox-offline-mirror-helper)
+fi
+apt-get install -y --no-remove --no-install-recommends "${extra[@]}"
+if [[ $1 == pve ]];then
+    # SDN launches only requested per-zone dnsmasq instances. Leave OVS
+    # and FRR opt-in, and do not allow the default dnsmasq to bind the LAN.
+    systemctl disable dnsmasq.service frr.service openvswitch-switch.service
+    for unit in dnsmasq.service frr.service openvswitch-switch.service;do
+        [[ $(systemctl is-enabled "$unit" 2>/dev/null || :) == disabled ]]
+    done
+    test -e /usr/lib/systemd/system/dnsmasq@.service
+    test ! -s /etc/openvswitch/conf.db
+    skopeo --version
+    ovs-vsctl --version
+    dnsmasq --version |sed -n '1p'
+    /usr/lib/frr/zebra --version|sed -n '1p'
+fi
+/usr/libexec/virtiofsd --version
+wg --version
+mkfs.f2fs -V
+numactl --version
+apt-get check
+test -z "$(dpkg --audit)"
+apt-get clean
+echo "PASS $1 optional virtualization package dependencies"
+ROOT

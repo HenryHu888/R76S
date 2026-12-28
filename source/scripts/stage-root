@@ -1,0 +1,178 @@
+#!/bin/bash
+set -euo pipefail
+edition=${1:?debian or pve}
+[[ $edition == pve || $edition == debian ]]
+base=/build/rootfs/$edition
+root=/build/images/$edition-root
+install -d "$root"
+# The input master never contains the final password or per-device SSH keys.
+rsync -aHAX --numeric-ids --delete "$base/" "$root/"
+# pvenetcommit applies interfaces.new before networking. The package postinst
+# generated this pending file while the chroot still had a loopback-only config.
+rm -f "$root/etc/network/interfaces.new"
+rsync -a --chown=0:0 /repo/overlay/common/ "$root/"
+if [[ -d /repo/overlay/$edition ]]; then rsync -a --chown=0:0 "/repo/overlay/$edition/" "$root/"; fi
+install -d "$root"/{etc/r76s,boot/firmware,var/lib/r76s,etc/network/interfaces.d,usr/local/sbin,usr/local/libexec/r76s,usr/lib/modules,usr/src}
+cp -a /build/stage/media/. "$root/"
+for helper in bench gpu-bench npu-bench transcode report net-report monitor hdmi cycles ddr radio thermal; do
+    install -m 0755 "/repo/scripts/r76s-$helper" "$root/usr/local/sbin/r76s-$helper"
+done
+/repo/scripts/onnx-install "$root"
+/repo/scripts/gpu-verify-install "$root"
+/repo/scripts/memory-verify-install "$root"
+/repo/scripts/cpu-verify-install "$root"
+/repo/scripts/rknn-model-install "$root"
+/repo/scripts/vdec-install "$root"
+/repo/scripts/trial-record-build "$root/usr/local/libexec/r76s/trial-record"
+install -Dm755 /repo/scripts/storage-verify "$root/usr/local/sbin/r76s-storage-verify"
+install -Dm755 /repo/scripts/rtc-verify "$root/usr/local/sbin/r76s-rtc-verify"
+install -Dm755 /repo/scripts/rtc-floor "$root/usr/local/libexec/r76s/rtc-floor"
+install -Dm755 /repo/scripts/io-verify "$root/usr/local/sbin/r76s-io-verify"
+install -Dm755 /repo/scripts/io-observe "$root/usr/local/sbin/r76s-io-observe"
+install -Dm755 /repo/scripts/radio-verify "$root/usr/local/sbin/r76s-radio-verify"
+install -Dm755 /repo/scripts/nic-verify "$root/usr/local/sbin/r76s-nic-verify"
+install -Dm755 /repo/scripts/mpp-verify "$root/usr/local/sbin/r76s-mpp-verify"
+install -Dm755 /repo/scripts/r76s-tf "$root/usr/local/libexec/r76s/card-gpt"
+chroot "$root" ldconfig
+# Both kernels use the upstream cfg80211 signing keys, not Debian's signer.
+chroot "$root" update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstream
+for db in regulatory.db regulatory.db.p7s; do
+    test "$(readlink "$root/etc/alternatives/$db")" = "/lib/firmware/$db-upstream"
+done
+echo "$edition" >"$root/etc/r76s/edition"
+find "$root/usr/local/libexec/r76s" -type f -exec chmod 755 {} +
+if [[ ${2:-} != smoke ]]; then
+    if [[ $edition == pve ]];then
+        # Keep the archive package in the master. This local Debian revision
+        # is deliberately lower than the next archive or security revision.
+        if [[ $(chroot "$root" dpkg-query -W -f='${Version}' libqb100) != 2.0.8-2+b1 ]]; then
+            echo 'Review the libqb build against the changed trixie base before staging.' >&2
+            exit 1
+        fi
+        cmp /repo/build/libqb/timers.patch /build/stage/libqb/timers.patch
+        for p in libqb100 libqb-dev;do
+            install -m644 "/build/stage/libqb/${p}_2.0.8-2+b1+r76s1_arm64.deb" "$root/tmp/$p.deb"
+        done
+        chroot "$root" dpkg --install /tmp/libqb100.deb /tmp/libqb-dev.deb
+        rm "$root/tmp/libqb100.deb" "$root/tmp/libqb-dev.deb"
+        install -Dm644 /repo/build/libqb/timers.patch "$root/usr/share/doc/r76s/libqb-timers.patch"
+        /repo/scripts/pve-container-install "$root"
+    fi
+    for k in lts bsp; do
+        stage=/build/stage/$k
+        test -s "$stage/version"
+        (cd "$stage"; sha256sum --check --strict --quiet kernel-set.sha256)
+        image_sha=$(sha256sum "$stage/firmware/Image" | cut -d' ' -f1)
+        [[ $(dpkg-deb -f "/build/stage/zfs-$edition-$k.deb" X-R76S-Kernel-SHA256) == "$image_sha" ]]
+        cp -a "$stage/lib/modules/." "$root/usr/lib/modules/"
+        cp -a "$stage/boot/." "$root/boot/"
+        if [[ -d $stage/usr/src ]]; then cp -a "$stage/usr/src/." "$root/usr/src/"; fi
+        [[ ! -d $stage/usr/share ]] || cp -a "$stage/usr/share/." "$root/usr/share/"
+        ver=$(<"$stage/version")
+        install -m644 "/build/stage/zfs-$edition-$k.deb" "$root/tmp/r76s-zfs-$k.deb"
+        chroot "$root" dpkg --install "/tmp/r76s-zfs-$k.deb"
+        rm "$root/tmp/r76s-zfs-$k.deb"
+        depmod -b "$root" "$ver"
+        test -s "$root/usr/lib/modules/$ver/modules.dep"
+        (
+            sed -e "s|  firmware/|  boot/firmware/$k/|" -e 's|  lib/|  usr/lib/|' "$stage/kernel-set.sha256"
+            cd "$root"
+            sha256sum usr/lib/modules/"$ver"/extra/zfs/{spl,zfs}.ko.zst
+        ) > "$root/etc/r76s/kernel-$k.sha256"
+    done
+    if [[ $edition == debian ]]; then
+        zed=( "$root"/var/cache/r76s/zfs-zed_*_arm64.deb )
+        [[ ${#zed[@]} == 1 && -s ${zed[0]} ]]
+        chroot "$root" dpkg -i "/var/cache/r76s/$(basename "${zed[0]}")"
+    fi
+fi
+rm -rf "$root/var/cache/r76s"
+# Give the OS full package management after deployment.
+rm -f "$root/usr/sbin/policy-rc.d"
+# Keep the owner locked until the board is claimed on first boot.
+sed -i -E 's/^root:[^:]*:/root:!:/' "$root/etc/shadow"
+chmod 600 "$root/etc/shadow"
+test "$(chroot "$root" passwd -S root | awk '{print $2}')" = L
+units=(r76s-grow r76s-keys r76s-ports r76s-hostid r76s-lan r76s-trial-rearm r76s-trial-record)
+for unit in r76s-tune r76s-wifi r76s-report; do
+    [[ ! -f $root/etc/systemd/system/$unit.service ]] || units+=("$unit")
+done
+if [[ $edition == pve ]]; then
+    units+=(r76s-pve-init)
+    SYSTEMD_OFFLINE=1 chroot "$root" systemctl enable r76s-unlock-guests.path
+    # pmxcfs and all normal PVE guest/storage daemons stay available. Keep
+    # corosync's vendor condition for a future explicit cluster configuration.
+    standalone=(pve-ha-crm.service pve-ha-lrm.service ceph.target ceph-fuse.target rbdmap.service)
+    SYSTEMD_OFFLINE=1 chroot "$root" systemctl disable "${standalone[@]}" corosync.service
+    SYSTEMD_OFFLINE=1 chroot "$root" systemctl mask "${standalone[@]}" watchdog-mux.service ceph-fuse@.service
+fi
+SYSTEMD_OFFLINE=1 chroot "$root" systemctl enable "${units[@]/%/.service}" networking.service ssh.service chrony.service systemd-pstore.service r76s-trial-expire.timer r76s-rtc-floor.timer
+# Keep Debian's normal startup links. Remove the stale link installed by
+# ifupdown2 before the R76S [Install] drop-in was added to the staged copy.
+if [[ $edition == debian ]];then
+    units_dir=$root/etc/systemd/system
+    obsolete=$units_dir/shutdown.target.wants/networking.service
+    if [[ -L $obsolete ]];then
+        [[ $(readlink "$obsolete") == /usr/lib/systemd/system/networking.service ]]
+        unlink "$obsolete"
+    fi
+    [[ ! -e $obsolete && -L $units_dir/basic.target.wants/networking.service &&
+       -L $units_dir/network.target.wants/networking.service ]]
+fi
+# Do not create unrequested lxcbr0/virbr0 NAT networks.
+SYSTEMD_OFFLINE=1 chroot "$root" systemctl disable lxc-net.service irqbalance.service hostapd.service >/dev/null
+printf 'USE_LXC_BRIDGE="false"\n' >"$root/etc/default/lxc-net"
+rm -f "$root/etc/libvirt/qemu/networks/autostart/default.xml"
+if [[ -e $root/etc/dhcp/dhclient.conf ]]; then
+    printf '\ntimeout 15;\nretry 10;\n' >>"$root/etc/dhcp/dhclient.conf"
+fi
+rm -f "$root"/etc/ssh/ssh_host_* "$root/var/lib/systemd/random-seed" "$root/var/lib/dbus/machine-id" \
+   "$root"/var/lib/dhcp/*leases* "$root"/var/lib/chrony/{drift,rtc,chrony.drift} "$root"/root/.bash_history \
+   "$root/var/lib/systemd/timesync/clock" \
+   "$root"/etc/machine-id "$root"/etc/resolv.conf "$root"/etc/hostid "$root"/etc/iscsi/initiatorname.iscsi
+rm -f "$root/.ready"
+# The source chroot may have run Mesa and user-management maintainer scripts.
+# Drop stale account databases and caches.
+rm -rf -- "$root/root/.cache"
+rm -f -- "$root"/etc/{passwd-,shadow-,group-,gshadow-}
+install -d -m0755 -o root -g root "$root/var/lib/systemd/timesync"
+if [[ ! -e "$root/usr/lib/systemd/system/systemd-timesyncd.service" ]]; then
+    for link in "$root"/etc/systemd/system/{dbus-org.freedesktop.timesync1.service,sysinit.target.wants/systemd-timesyncd.service}; do
+        if [[ -L $link && $(readlink "$link") == */systemd-timesyncd.service ]]; then rm -f "$link"; fi
+    done
+fi
+mkdir -p "$root/etc/systemd/system-generators"
+ln -sfn /dev/null "$root/etc/systemd/system-generators/systemd-ssh-generator"
+: >"$root/etc/machine-id"
+: >"$root/etc/resolv.conf"
+# A first boot without a powered RTC or NTP still has a reasonable lower
+# bound for TLS and PVE certificate generation.
+touch "$root/usr/lib/clock-epoch"
+mkdir -p "$root/var/lib/dbus"
+ln -sf /etc/machine-id "$root/var/lib/dbus/machine-id"
+rm -rf "$root"/var/log/journal/* "$root"/var/cache/apt/archives/*.deb "$root"/var/lib/apt/lists/* \
+    "$root"/var/cache/apt/{pkgcache,srcpkgcache}.bin "$root"/var/cache/debconf/*-old "$root"/tmp/* "$root"/var/tmp/*
+find "$root/var/log" -type f -exec truncate -s 0 {} +
+if [[ $edition == pve ]]; then
+    printf 'GenerateName=yes\n' >"$root/etc/iscsi/initiatorname.iscsi"
+    # Upstream qemu-server also requests the x86-only msr driver.
+    printf 'vhost_net\n' >"$root/etc/modules-load.d/qemu-server.conf"
+    if [[ ${2:-} != smoke ]]; then
+        template=$(</build/stage/template/name)
+        install -Dm644 "/build/stage/template/$template" "$root/var/lib/vz/template/cache/$template"
+        echo "$template" >"$root/etc/r76s/template"
+        install -d "$root/usr/share/r76s/ct"
+        cp -a /build/stage/ct-bundle/. "$root/usr/share/r76s/ct/"
+        (cd "$root/usr/share/r76s/ct"; sha256sum --check --strict SHA256SUMS)
+    fi
+    # pveproxy otherwise blocks first boot on a repository refresh.
+    touch "$root/var/log/pveam.log"
+    # Node identity, certs and the pmxcfs database are generated on first boot.
+    [[ ! -e $root/var/lib/pve-cluster/config.db ]]
+fi
+# dpkg-query expands these fields in the target.
+# shellcheck disable=SC2016
+chroot "$root" dpkg-query -W -f='${db:Status-Status}\t${binary:Package}\t${Version}\n' | \
+    awk -F '\t' '$1=="installed" {print $2"\t"$3}' | sort >"$root/etc/r76s/packages.tsv"
+test -z "$(chroot "$root" dpkg --audit)"
+echo "$edition root staged"

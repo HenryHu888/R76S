@@ -1,0 +1,27 @@
+From a3838c21e28e536c10ce03ffa1c24afaa57b5b48
+Subject: [PATCH 1/2] mmc: core: sdio: retry without UHS if UHS init fails
+Source: https://github.com/torvalds/linux/commit/a3838c21e28e536c10ce03ffa1c24afaa57b5b48
+License: GPL-2.0-or-later
+Reviewed-by: Shawn Lin <shawn.lin@rock-chips.com>
+Signed-off-by: Deomid rojer Ryabkov <rojer@rojer.me>
+Signed-off-by: Ulf Hansson <ulfh@kernel.org>
+
+--- a/drivers/mmc/core/sdio.c
++++ b/drivers/mmc/core/sdio.c
+@@ -867,8 +867,14 @@ static int mmc_sdio_init_card(struct mmc_host *host, u32 ocr,
+ 	/* Only if card supports 1.8v and UHS signaling */
+ 	if ((ocr & R4_18V_PRESENT) && card->sw_caps.sd3_bus_mode) {
+ 		err = mmc_sdio_init_uhs_card(card);
+-		if (err)
+-			goto remove;
++		if (err) {
++			pr_warn("%s: UHS init failed (%d), retrying without UHS\n",
++				mmc_hostname(host), err);
++			mmc_sdio_pre_init(host, ocr_card,
++					  oldcard ? NULL : card);
++			retries = 0;
++			goto try_again;
++		}
+ 	} else {
+ 		/*
+ 		 * Switch to high-speed (if supported).

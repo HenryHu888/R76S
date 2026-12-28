@@ -1,0 +1,5 @@
+SUBSYSTEM=="dma_heap", GROUP="render", MODE="0660"
+KERNEL=="mali[0-9]*", GROUP="render", MODE="0660"
+KERNEL=="mpp_service|rga|rknpu|rkvdec|rkvenc|vpu_service|iep|vdpp", GROUP="render", MODE="0660"
+SUBSYSTEM=="accel", KERNEL=="accel[0-9]*", GROUP="render", MODE="0660"
+SUBSYSTEM=="sound", ENV{ID_PATH}=="platform-hdmi-sound", ENV{SOUND_DESCRIPTION}="R76S HDMI Audio"

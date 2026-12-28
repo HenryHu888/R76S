@@ -1,0 +1,41 @@
+#!/usr/bin/python3
+"""Bound reloads of a DW watchdog already armed for an R76S firmware trial."""
+import hashlib
+from pathlib import Path
+import sys
+repo=Path(__file__).resolve().parents[1]
+driver=Path('drivers/watchdog/dw_wdt.c')
+header=driver.with_name('r76s-trial.h')
+expected={
+    'lts':'9cfd47bad58d65f735ba67081ca574289c4e70ee78fedf2ff573bb2cf7c4aad9',
+    'bsp':'223b0266dafc4d724fd969de1ebda30487070b15ef340c9d36b374f01c894528'
+}[sys.argv[1]]
+old=driver.read_text()
+items=[
+  ('struct dw_wdt {\n','struct dw_wdt {\n\tunsigned int\t\tr76s_pending;\n'),
+  ('static void dw_wdt_update_mode(', '#include "r76s-trial.h"\n\nstatic void dw_wdt_update_mode('),
+  ('\tplatform_set_drvdata(pdev, dw_wdt);\n','\tplatform_set_drvdata(pdev, dw_wdt);\n\tr76s_watch_trial(dw_wdt, dev);\n'),
+  ('\tdw_wdt->control = readl(dw_wdt->regs + WDOG_CONTROL_REG_OFFSET);',
+   '\tif (READ_ONCE(dw_wdt->r76s_pending))\n\t\treturn -EBUSY;\n\tdw_wdt->control = readl(dw_wdt->regs + WDOG_CONTROL_REG_OFFSET);')
+]
+for func in ('ping','set_timeout','set_pretimeout','start'):
+    block=old[old.index('static int dw_wdt_'+func+'('):]
+    pos=block.index('\n\n')
+    orig=block[:pos+2]
+    if 'struct dw_wdt *dw_wdt = to_dw_wdt(wdd);' not in orig:
+        raise SystemExit('unexpected DW driver definition '+func)
+    items.append((orig,orig+'\tif (r76s_feed_expired(dw_wdt))\n\t\treturn -ETIMEDOUT;\n\n'))
+raw=old
+for orig,new in items:
+    raw=raw.replace(new,orig)
+if hashlib.sha256(raw.encode()).hexdigest()!=expected:
+    raise SystemExit('unexpected DW source, confirm all reload paths')
+data=raw
+for orig,new in items:
+    if data.count(orig)!=1:raise SystemExit('unexpected DW driver anchor')
+    data=data.replace(orig,new)
+if data!=old:driver.write_text(data)
+want=(repo/'build/r76s-wdt/trial.h').read_bytes()
+if not header.is_file() or header.read_bytes()!=want:
+    header.write_bytes(want)
+print('DW trial window',sys.argv[1],hashlib.sha256(want).hexdigest())

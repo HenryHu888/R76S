@@ -1,0 +1,386 @@
+#!/usr/bin/python3
+"""Select a verified one-boot R76S profile. Firmware always falls back to stock."""
+import argparse
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess as sp
+import tempfile
+import time
+
+ROOT=Path("/boot/firmware")
+ETC=Path("/etc/r76s")
+PREF=ETC/"preferred-profile"
+ACK=Path("/run/r76s-trial-ok")
+HOLD=Path("/run/r76s-trial-hold")
+HOLD_UNIT="r76s-trial-hold.service"
+BOOT_ID=Path("/proc/sys/kernel/random/boot_id")
+DW=Path("/sys/class/watchdog/watchdog0")
+MARKER="R76STRY.TXT"
+NAMES=("stock","open","turbo","bsp")
+DT="rk3576-nanopi-r76s"
+def need(condition,message):
+    if not condition:
+        raise ValueError(message)
+
+def shell(*args, timeout=6):
+    return sp.check_output(args,text=True,timeout=timeout,stderr=sp.DEVNULL).strip()
+
+def atomic(path,data):
+    need(not path.is_symlink() and (not path.exists() or path.is_file()),"unexpected file type")
+    with tempfile.NamedTemporaryFile(dir=path.parent,prefix="r76s-",delete=False) as tmp:
+        stage=Path(tmp.name)
+        try:
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            os.replace(stage,path)
+            shell("sync","-f",str(path.parent),timeout=20)
+            need(path.read_bytes()==data,"readback failed")
+        finally:
+            stage.unlink(missing_ok=True)
+
+def token(name):
+    need(name in NAMES,"unknown profile")
+    return ("R76S-R13 "+name+"\n").encode("ascii")
+
+def pending(root):
+    p=root/MARKER
+    need(not p.is_symlink(),"unexpected marker link")
+    if not p.exists():return None
+    need(p.is_file() and p.stat().st_size<=32,"bad marker")
+    data=p.read_bytes()
+    if data in [("R76S-OLD "+x+"\n").encode() for x in NAMES]:
+        return None
+    found=[x for x in NAMES if data==token(x)]
+    need(len(found)==1,"unknown marker, inspect the boot volume")
+    return found[0]
+
+def command_line(text):
+    def field(key):
+        values=[w.split("=",1)[1] for w in text.split() if w.startswith(key+"=")]
+        need(len(values)<2,"repeated kernel argument")
+        return values[0] if values else ""
+    return field("r76s.profile"),field("r76s.trial"),field("root")
+
+def artefacts(root,name,partid,hashfile,menu=None):
+    """Validate the recovery pair and the selected pair before any FAT write."""
+    need(name in NAMES and re.fullmatch(r"[a-f0-9-]{36}",partid),"bad profile or root ID")
+    need((root/"R76S13.ID").read_bytes()==b"R76S-R13\n","boot volume is not R13")
+    if menu is None:menu=(root/"extlinux/extlinux.conf").read_bytes().decode("utf-8")
+    need("\r" not in menu and "\0" not in menu and menu.endswith("\n"),"menu must use LF line endings")
+    need(menu.startswith("DEFAULT stock\n") and len(re.findall(r"^\s*DEFAULT\s+",menu,re.M|re.I))==1,
+         "expected one DEFAULT stock")
+    sections={}
+    for line in menu.splitlines():
+        fields=line.split()
+        if not fields:continue
+        kind=fields[0].upper()
+        if kind=="LABEL":
+            need(len(fields)==2 and fields[1] in NAMES and fields[1] not in sections,"unexpected label")
+            label=fields[1]
+            sections[label]={}
+        elif kind in ("LINUX","FDT","APPEND"):
+            need(sections and kind not in sections[label] and len(fields)>1,"bad boot entry")
+            sections[label][kind]=fields[1:]
+        elif kind not in ("MENU","DEFAULT","TIMEOUT") and not kind.startswith("#"):
+            raise ValueError("unexpected menu directive")
+    need(set(sections)==set(NAMES),"incomplete profile set")
+    records={}
+    for row in hashfile.read_text().splitlines():
+        digest,rel=row.split()
+        need(re.fullmatch("[0-9a-f]{64}",digest) and rel not in records,"bad image checksum record")
+        records[rel]=digest
+    identity=hashlib.sha256()
+    for profile in dict.fromkeys(("stock",name)):
+        files=sections[profile]
+        need(set(files)=={"LINUX","FDT","APPEND"},"missing kernel, DTB or arguments")
+        branch="bsp" if profile=="bsp" else "lts"
+        suffix={"open":"-open","stock":"-stock"}.get(profile,"")
+        need(files["LINUX"]==["/"+branch+"/Image"],"unexpected kernel file")
+        need(len(files["FDT"])==1 and re.fullmatch("/"+branch+"/"+DT+suffix+
+            r"(?:-header-(?:gpio|uart6|i2c4|spi3))?\.dtb",files["FDT"][0]),"unexpected DTB")
+        expected=(profile,"","PARTUUID="+partid)
+        need(command_line(" ".join(files["APPEND"]))==expected,"root or profile mismatch")
+        if profile=="stock":
+            need([x for x in files["APPEND"] if x.startswith("pcie_dw_rockchip.r76s_msi64=")]==
+                 ["pcie_dw_rockchip.r76s_msi64=0"],"stock must preserve the single MSI bank")
+        for key in ("LINUX","FDT"):
+            rel=files[key][0][1:]
+            p=root/rel
+            need(p.is_file() and not p.is_symlink() and 0<p.stat().st_size<=128*1024*1024,"missing boot file")
+            with p.open("rb") as fp: digest=hashlib.file_digest(fp,"sha256").hexdigest()
+            need(records.get(rel)==digest,"file changed, review kernel or DTB first: "+rel)
+            identity.update(bytes.fromhex(digest))
+    identity.update(menu.encode())
+    return identity.hexdigest()
+
+def check_loaders(path,inventory):
+    # Read exactly the two ranges written by make-disk. GPT and filesystem
+    # growth may change unrelated sectors. Never open a partition for writing.
+    entries=inventory.read_text().splitlines()
+    need(len(entries)==2,"incomplete firmware inventory")
+    with path.open("rb",buffering=0) as disk:
+        for line,(expected,lba,limit) in zip(entries,(("idbloader.img",64,16384),("u-boot.itb",16384,32768))):
+            filename,length,digest=line.split("\t")
+            size=int(length)
+            need(filename==expected and str(size)==length and 0<size<=512*(limit-lba)
+                 and re.fullmatch("[0-9a-f]{64}",digest),"bad loader inventory")
+            block=os.pread(disk.fileno(),size,lba*512)
+            need(len(block)==size and hashlib.sha256(block).hexdigest()==digest,
+                 "bootloader differs from R13: "+filename)
+    return inventory.read_bytes()
+
+def watchdog_policy():
+    # systemd-analyze selects the effective drop-ins and their precedence.
+    text=shell("systemd-analyze","cat-config","systemd/system.conf")
+    expected={"WatchdogDevice":"/dev/watchdog0","RuntimeWatchdogSec":"30s",
+              "RebootWatchdogSec":"80s","KExecWatchdogSec":"80s"}
+    manager=False
+    settings={}
+    for row in text.splitlines():
+        row=row.strip()
+        if row.startswith("["):
+            manager=row=="[Manager]"
+        elif manager and "=" in row:
+            key,value=row.split("=",1)
+            if key.strip() in expected:settings[key.strip()]=value.strip()
+    need(settings==expected,"unexpected PID 1 watchdog policy")
+    return text.encode()
+
+def unique_partitions(partid,expected,listing):
+    syntax=r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}"
+    need(partid!=expected and all(re.fullmatch(syntax,x) and x!="00000000-0000-0000-0000-000000000000"
+         for x in (partid,expected)),"invalid root or boot partition identity")
+    observed=[row.strip().lower() for row in listing.splitlines() if row.strip()]
+    need(observed.count(partid)==1 and observed.count(expected)==1,
+         "missing or duplicate root or boot PARTUUID, check all connected media")
+
+def check_mounts(partid,*,unique=True):
+    need(os.path.ismount(ROOT),"boot partition is not mounted")
+    part=shell("findmnt","-nro","SOURCE","--mountpoint",str(ROOT))
+    need(shell("blkid","-s","LABEL","-o","value",part)=="R76S_BOOT","wrong boot volume")
+    expected=shell("blkid","-s","PARTUUID","-o","value",part)
+    need(any(row.split()[:3]==["PARTUUID="+expected,str(ROOT),"vfat"] for row in
+             Path("/etc/fstab").read_text().splitlines()),"unexpected FAT partition")
+    bootdev=Path("/sys/dev/block") / shell("findmnt","-nro","MAJ:MIN","--mountpoint",str(ROOT))
+    rootdev=Path("/sys/dev/block") / shell("findmnt","-nro","MAJ:MIN","--mountpoint","/")
+    need(bootdev.resolve(strict=True).parent==rootdev.resolve(strict=True).parent and
+         (bootdev/"partition").read_text().strip()=="1" and (rootdev/"partition").read_text().strip()=="2",
+         "root and firmware are on different disks")
+    need(shell("blkid","-s","PARTUUID","-o","value",str(Path("/dev")/rootdev.resolve().name))==partid,
+         "mounted root UUID differs from the expected partition")
+    if unique:
+        unique_partitions(partid,expected,shell("lsblk","-nr","-o","PARTUUID"))
+    return rootdev
+
+def fingerprint(name,rootarg,*,cancel=False):
+    partid=(ETC/"root-partuuid").read_text().strip()
+    need(rootarg=="PARTUUID="+partid,"wrong running root")
+    need((ETC/"image-revision").read_text().strip()=="13","not an R13 root")
+    compatible=Path("/proc/device-tree/compatible").read_bytes().split(b"\0")
+    need(b"rockchip,rk3576" in compatible and
+        any(s in compatible for s in (b"friendlyarm,nanopi-r76s",b"friendlyelec,nanopi-r76s")),"wrong board")
+    # A cancellation can only clear this running system's paired FAT.
+    # New requests and acceptance must also rule out cloned identities.
+    rootdev=check_mounts(partid,unique=not (cancel and name=="stock"))
+    boot=artefacts(ROOT,name,partid,ETC/"boot.sha256")
+    # Allow emergency cancellation even after a local DKMS override. When
+    # arming a different profile, check critical drivers for it and stock.
+    if cancel and name=="stock":return boot
+    parent=rootdev.resolve(strict=True).parent
+    need(re.fullmatch(r"mmcblk[0-9]+",parent.name),"firmware is not on MMC")
+    disk=Path("/dev")/parent.name
+    dev=disk.stat().st_rdev
+    need(disk.is_block_device() and not disk.is_symlink() and
+         (parent/"dev").read_text().strip()==f"{os.major(dev)}:{os.minor(dev)}","wrong boot disk")
+    kinds=("lts","bsp") if name=="bsp" else ("lts",)
+    identity=hashlib.sha256(bytes.fromhex(boot))
+    identity.update(check_loaders(disk,ETC/"loader.tsv"))
+    identity.update(hashlib.sha256(watchdog_policy()).digest())
+    for k in kinds:
+        shell("/usr/local/sbin/r76s-kernel-check",k,"--quick",timeout=12)
+        identity.update((ETC/f"kernel-{k}.sha256").read_bytes())
+    return identity.hexdigest()
+
+def check_kernel():
+    need(not int(Path("/proc/sys/kernel/tainted").read_text()) & ((1<<7)|(1<<9)),"kernel Oops or warning")
+
+def network(net=Path("/sys/class/net")):
+    for dev,master in (("lan","vmbr0"),("wan","vmbr1")):
+        need((net/dev/"master").resolve(strict=True).name==master,"wrong bridge for "+dev)
+    for dev in ("lan","vmbr0"):
+        need((net/dev/"carrier").read_text().strip()=="1" and
+             (net/dev/"operstate").read_text().strip()=="up","management link down: "+dev)
+    need((net/"lan/brport/state").read_text().strip()=="3","LAN bridge port is not forwarding")
+    need(shell("ip","-o","-4","address","show","dev","vmbr0","scope","global"),"LAN has no management address")
+    for dev in ("vmbr1","wan"):
+        need(not shell("ip","-o","address","show","dev",dev),"WAN has a host address")
+
+def health(profile):
+    # PID 1 keeps the hardware watchdog. Never open a second watchdog handle.
+    wd=DW
+    need((wd/"device").resolve().name=="2ace0000.watchdog" and (wd/"state").read_text().strip()=="active"
+         and (wd/"identity").read_text().strip()=="Synopsys DesignWare Watchdog","DW watchdog inactive")
+    need(any(fd.resolve().name in ("watchdog0","watchdog") for fd in Path("/proc/1/fd").iterdir()),
+         "PID 1 does not own the watchdog")
+    need((wd/"timeout").read_text().strip()=="44","unexpected runtime watchdog timeout")
+    check_kernel()
+    need(Path("/dev/kvm").is_char_device(),"KVM unavailable")
+    need(set(os.sched_getaffinity(0))==set(range(8)) or
+         Path("/sys/devices/system/cpu/online").read_text().strip()=="0-7","CPU offline")
+    network()
+    if profile in ("turbo","bsp"):
+        npu=Path("/sys/bus/platform/devices/27700000.npu")
+        need((npu/"driver").resolve(strict=True).name.lower()=="rknpu","RKNN driver not bound")
+        need((npu/"iommu_group").is_symlink(),"RKNN has no IOMMU group")
+        devices=[]
+    else:
+        devices=["/dev/accel/accel0"]
+    if profile in ("turbo","open","bsp"):devices.extend(("/dev/mpp_service","/dev/rga"))
+    for dev in devices:need(Path(dev).is_char_device(),"missing "+dev)
+    services=["networking","r76s-tune","ssh"]
+    if (ETC/"edition").read_text().strip()=="pve":
+        services.extend(("pve-cluster","pvestatd","pveproxy","pvedaemon","pvescheduler"))
+        need(shell("curl","--fail","--max-time","4","-sS","--cacert","/etc/pve/pve-root-ca.pem",
+                   "-o","/dev/null","-w","%{response_code}","https://127.0.0.1:8006/")=="200","PVE HTTPS")
+    need(shell("systemctl","is-active",*services).splitlines()==["active"]*len(services),"required service inactive")
+
+def queue(name,rootarg):
+    fingerprint(name,rootarg,cancel=(name=="stock"))
+    pending(ROOT)
+    HOLD.unlink(missing_ok=True)
+    PREF.unlink(missing_ok=True)
+    shell("sync","-f",str(ETC))
+    if name=="stock":
+        (ROOT/MARKER).unlink(missing_ok=True)
+        shell("sync","-f",str(ROOT))
+        print("Next boot uses stock. Automatic re-arming is off.")
+    else:
+        atomic(ROOT/MARKER,token(name))
+        print("One boot queued for",name,"with stock fallback.")
+        print("Start --confirm or --keep before 220 s. Health checks must finish before 225 s.")
+
+def test_stock(active,trial,rootarg):
+    need(active=="stock" and not trial,"start this test from an ordinary stock boot")
+    need(not HOLD.exists() and not PREF.exists(),"cancel the previous preference with r76s-profile stock")
+    fingerprint("stock",rootarg)
+    need(pending(ROOT) is None,"a request is already pending")
+    health("stock")
+    atomic(ROOT/MARKER,token("stock"))
+    print("Stock trial queued. Keep rescue media available. No reboot was requested.")
+    print("Leave it unconfirmed to test the 240 s return to ordinary stock.")
+
+def confirm_driver(name):
+    # The driver's upper bound also applies to kernel-managed reloads after
+    # a magic close. Confirm after health checks but before starting guests.
+    status=DW/"device/r76s_trial"
+    current=status.read_text().strip()
+    if current=="pending "+name:
+        status.write_text(name+"\n")
+    need(status.read_text().strip()=="accepted "+name,"DW trial confirmation failed")
+
+def consumed(name,trial):
+    need(name in NAMES and name==trial,"a matching firmware trial is required")
+    need(pending(ROOT) is None and (ROOT/MARKER).read_bytes()==("R76S-OLD "+name+"\n").encode(),
+         "expected the request consumed by this firmware trial")
+
+def orderly():
+    jobs=shell("systemctl","--no-pager","--plain","--no-legend","list-jobs","reboot.target","poweroff.target")
+    for line in jobs.splitlines():
+        fields=line.split()
+        if len(fields)==4 and fields[0].isdecimal() and fields[1] in ("poweroff.target","reboot.target") \
+                and fields[2]=="start" and fields[3] in ("waiting","running"):
+            return True
+    return False
+
+def shutdown(name,trial,rootarg):
+    # Boot failure, watchdog, emergency isolation and abrupt loss of power
+    # never run an unrestricted "stop" handler that could re-arm a trial.
+    if not HOLD.is_file() or not orderly():return
+    ticket=HOLD.read_bytes()
+    HOLD.unlink()
+    boot_id=BOOT_ID.read_bytes()
+    need(ACK.read_bytes()==boot_id,"no approval for this boot")
+    consumed(name,trial)
+    need((DW/"device/r76s_trial").read_text().strip()=="accepted "+name,"trial not accepted")
+    identity=(name+" "+fingerprint(name,rootarg)+"\n").encode()
+    need(ticket==boot_id+identity and PREF.read_bytes()==identity,"boot preference or image changed")
+    check_kernel()
+    need(orderly(),"orderly shutdown no longer pending")
+    atomic(ROOT/MARKER,token(name))
+    print("Queued one boot during orderly shutdown:",name)
+
+def approve(name,trial,rootarg,repeat=False,automatic=False):
+    consumed(name,trial)
+    need(not repeat or name!="stock","stock is already the fallback, use --confirm")
+    if automatic and time.clock_gettime(time.CLOCK_BOOTTIME)>=215:
+        print("Automatic approval window closed, awaiting firmware rollback")
+        return
+    need(time.clock_gettime(time.CLOCK_BOOTTIME)<220,"too close to the rollback deadline")
+    identity=(name+" "+fingerprint(name,rootarg)+"\n").encode()
+    if automatic:
+        need(PREF.is_file() and PREF.read_bytes()==identity,"profile or image changed, automatic approval declined")
+    health(name)
+    if repeat:
+        shell("systemctl","start",HOLD_UNIT)
+        need(shell("systemctl","is-active",HOLD_UNIT)=="active","shutdown check not active")
+    need(time.clock_gettime(time.CLOCK_BOOTTIME)<225,"late confirmation")
+    confirm_driver(name)
+    boot_id=BOOT_ID.read_bytes()
+    HOLD.unlink(missing_ok=True)
+    atomic(ACK,boot_id)
+    if repeat:
+        if not automatic:atomic(PREF,identity)
+        atomic(HOLD,boot_id+identity)
+        print("Healthy boot confirmed. One",name,"request deferred until orderly shutdown.")
+    else:
+        PREF.unlink(missing_ok=True)
+        print("Boot confirmed. Next boot uses stock.")
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    actions=parser.add_mutually_exclusive_group()
+    actions.add_argument("profile",nargs="?",choices=NAMES,help="queue one trial, or select stock to cancel")
+    actions.add_argument("--confirm",action="store_true",help="accept this boot only")
+    actions.add_argument("--test-stock",action="store_true",help="test the trial path without changing the stock kernel or DTB")
+    actions.add_argument("--keep",action="store_true",help="also re-arm this profile on healthy boots")
+    actions.add_argument("--auto",action="store_true",help=argparse.SUPPRESS)
+    actions.add_argument("--shutdown",action="store_true",help=argparse.SUPPRESS)
+    args=parser.parse_args()
+    need(os.geteuid()==0,"root required")
+    active,trial,rootarg=command_line(Path("/proc/cmdline").read_text())
+    with open("/run/lock/r76s-profile","a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        if args.shutdown:
+            return shutdown(active,trial,rootarg)
+        if args.test_stock:
+            return test_stock(active,trial,rootarg)
+        if args.auto and (not trial or not PREF.exists() or ACK.exists()):return
+        if args.auto or args.confirm or args.keep:
+            return approve(active,trial,rootarg,args.auto or args.keep,args.auto)
+        if args.profile:
+            need(not trial or ACK.exists() or args.profile=="stock","confirm the current boot first")
+            return queue(args.profile,rootarg)
+        need(os.path.ismount(ROOT),"boot volume not mounted")
+        print("Active",active or "unknown","("+os.uname().release+")")
+        queued=pending(ROOT)
+        print("Firmware fallback stock. Pending one-boot request",queued or "none")
+        if queued and active=="stock" and not trial:
+            print("Check the boot medium before rebooting or removing a card.")
+            print("A pending request on this volume can be used on a later boot.")
+            print("If unintended, cancel it with r76s-profile stock and verify status again.")
+        if HOLD.is_file():print("A request is deferred until orderly reboot or poweroff.")
+        if trial:print("Trial",trial,"confirmed" if ACK.exists() else "unconfirmed, rolls back at 240 s")
+        print("Use r76s-profile {turbo,open,bsp,stock}. Turbo and open need active cooling.")
+        if active=="stock" and not trial and not queued:print("Use --test-stock first to exercise one-shot recovery.")
+        print("Start --confirm or --keep before 220 s. Finish health checks before 225 s.")
+        print("--keep defers re-arming until orderly shutdown. An unconfirmed trial reboots at 240 s.")
+
+if __name__=="__main__":
+    try: main()
+    except (OSError,ValueError,sp.SubprocessError) as exc:
+        raise SystemExit("Stopped: "+str(exc))

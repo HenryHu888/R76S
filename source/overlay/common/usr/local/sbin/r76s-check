@@ -1,0 +1,352 @@
+#!/usr/bin/python3
+"""Report what actually works on a NanoPi R76S. No server or network benchmark starts implicitly."""
+import argparse
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--quick", action="store_true", help="inventory only, skip guest, GPU, NPU and media workloads")
+parser.add_argument("--stress", type=int, metavar="SECONDS", help="run verified CPU stress (10 to 3600 s) with thermal cutoff")
+parser.add_argument("--io", action="store_true", help="fio write/read/verify a new 256 MiB temporary file in /var/tmp")
+parser.add_argument("--mali", action="store_true", help="test optional BSP Mali userspace (review r76s-mali --license before use)")
+args = parser.parse_args()
+if os.geteuid():
+    parser.error("run as root")
+if args.stress is not None and not 10 <= args.stress <= 3600:
+    parser.error("stress time must be in [10,3600]")
+failed = []
+skipped = []
+evidence = runpy.run_path("/usr/local/libexec/r76s/check-evidence")
+
+def read(path, default=""):
+    try:
+        return Path(path).read_text().rstrip("\0\n")
+    except OSError:
+        return default
+
+def report(label, ok, details=""):
+    if ok is None:
+        skipped.append(label)
+    elif not ok:
+        failed.append(label)
+    print(f"[{'SKIP' if ok is None else 'OK' if ok else 'FAIL'}] {label} {details}", flush=True)
+
+def run(*cmd, timeout=45):
+    try:
+        p = sp.run(cmd, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.STDOUT,
+                   text=True, errors="replace", timeout=timeout, check=False)
+        return (p.returncode == 0, p.stdout.strip())
+    except (OSError, sp.TimeoutExpired) as e:
+        return False, str(e)
+
+def check(label, *cmd, timeout=45):
+    ok, out = run(*cmd, timeout=timeout)
+    report(label, ok, out[-1000:])
+    return ok
+
+def temperatures():
+    try:
+        read_tsadc=runpy.run_path("/usr/local/sbin/r76s-monitor")["temperatures"]
+        return {name:v/1000 for name,v in read_tsadc(Path("/sys/class/thermal"),os.uname().release).items()}
+    except (ValueError,OSError) as e:
+        print("TSADC unavailable",e,flush=True)
+        return {}
+
+def clocks():
+    return {p.name: read(p/"scaling_cur_freq") for p in policies}
+
+def media():
+    ff = ["ffmpeg-rk", "-hide_banner", "-nostdin", "-loglevel", "error", "-xerror",
+          "-abort_on","empty_output", "-y"]
+    with tempfile.TemporaryDirectory(prefix="r76s-", dir="/run") as d:
+        h264 = d + "/a.h264"
+        hevc = d + "/b.hevc"
+        mjpg = d + "/still.jpg"
+        source = ["-f","lavfi","-i","testsrc2=size=1280x720:rate=30"]
+        encoded = check("MPP H.264 encode", *ff, *source, "-frames:v","30", "-vf","format=nv12",
+                        "-c:v","h264_rkmpp", "-g","15", "-b:v","4M",h264)
+        if encoded and profile != "open":
+            rendered = check("MPP H.264 decode + RGA scale + HEVC encode", *ff,
+                "-hwaccel","rkmpp","-hwaccel_output_format","drm_prime",
+                "-c:v","h264_rkmpp","-i",h264,"-vf","scale_rkrga=w=640:h=360:format=nv12",
+                "-frames:v","30", "-c:v","hevc_rkmpp","-b:v","2M",hevc)
+            if rendered:
+                ok, out = run("ffprobe-rk", "-v","error","-count_frames", "-select_streams","v:0",
+                    "-show_entries","stream=width,height,nb_read_frames","-of","csv=p=0",hevc)
+                report("HEVC dimensions and frame count", ok and out.strip()=="640,360,30", out)
+        elif profile == "open":
+            report("MPP video decode", None, "V4L2 stateless decoder selected")
+        if check("MPP JPEG encode", *ff, *source, "-frames:v","1", "-vf","format=nv12",
+                 "-c:v","mjpeg_rkmpp","-update","1", mjpg):
+            check("MPP JPEG decode", *ff, "-c:v","mjpeg_rkmpp","-i",mjpg,"-frames:v","1","-f","null","-")
+        if profile != "open":
+            for codec, sample in (("hevc","sample.hevc"),("av1","av1.ivf"),("vp9","vp9.ivf")):
+                ok, log = run(*ff, "-progress","pipe:1", "-hwaccel","rkmpp",
+                   "-hwaccel_output_format","drm_prime", "-c:v",codec+"_rkmpp",
+                   "-i","/usr/share/r76s/samples/"+sample,"-f","null","-")
+                frames = re.findall(r"(?m)^frame=(\d+)$",log)
+                count = frames[-1] if frames else "0"
+                report("MPP "+codec.upper()+" decode", ok and count=="12", count+" frames" if ok else log[-400:])
+
+def stress(seconds):
+    # On a board with unreadable temperature sensors there is no reliable cutoff.
+    t = temperatures()
+    baseline=set(t)
+    if not hardware or len(t)!=6 or max(t.values()) >= 85:
+        report("CPU stress", False, f"missing R76S thermal data or hot at start {t}")
+        return
+    print(f"Starting {seconds}s, automatic stop at 85 C.", flush=True)
+    cmd = ["stress-ng","--cpu","8","--cpu-method","all","--verify","--metrics-brief","--timeout", f"{seconds}s"]
+    def cancel(signum, frame):
+        raise InterruptedError(f"interrupted by signal {signum}")
+    signal.signal(signal.SIGHUP,cancel)
+    signal.signal(signal.SIGTERM,cancel)
+    proc = sp.Popen(cmd, stdin=sp.DEVNULL, start_new_session=True)
+    begin = time.monotonic()
+    cutoff = False
+    try:
+        while proc.poll() is None:
+            t = temperatures()
+            print(f"{int(time.monotonic()-begin):4d}s {t} kHz {clocks()}", flush=True)
+            if (set(t)!=baseline or min(t.values()) <= -20 or max(t.values()) >= 85
+                    or time.monotonic()-begin>seconds+60):
+                cutoff = True
+                break
+            time.sleep(1)
+    finally:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid,signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(10)
+            except sp.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid,signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+    report("CPU stress", proc.returncode == 0 and not cutoff, "thermal cutoff" if cutoff else f"exit {proc.returncode}")
+
+edition = read("/etc/r76s/edition")
+model = read("/proc/device-tree/model", "no DT")
+hardware = any(f"{vendor},nanopi-r76s" in read("/proc/device-tree/compatible")
+               for vendor in ("friendlyarm", "friendlyelec"))
+selected = re.search(r"\br76s\.profile=(\w+)", read("/proc/cmdline"))
+profile = selected[1] if selected else "unknown"
+print(model, edition, os.uname().release, profile, flush=True)
+print(run("uptime")[1])
+print(run("free","-h")[1])
+print(run("df","-h","/","/boot/firmware")[1])
+print(run("lsblk","-o","NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS")[1])
+print(run("ip","-br","addr")[1])
+print(run("bridge","link")[1])
+def mounted_partition(path):
+    device = os.stat(path).st_dev
+    return Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}").resolve()
+
+root_partition = mounted_partition("/")
+boot_partition = mounted_partition("/boot/firmware")
+errors = read(f"/sys/fs/ext4/{root_partition.name}/errors_count", "unknown")
+sectors = read(root_partition/"size")
+expanded = read("/var/lib/r76s/expanded").splitlines()
+disk_ok = (read(root_partition/"partition") == "2" and sectors.isdigit()
+           and f"sectors={sectors}" in expanded and errors == "0"
+           and not (os.statvfs("/").f_flag & os.ST_RDONLY))
+report("root expansion", disk_ok, f"sectors={sectors} ext4_errors={errors}")
+report("boot partition", os.path.ismount("/boot/firmware")
+       and read(boot_partition/"partition") == "1" and boot_partition.parent == root_partition.parent)
+ok, services = run("systemctl","--failed","--no-legend")
+report("no failed services", ok and not services, services)
+ok, value = run("/usr/bin/hostid")
+report("ZFS hostid", ok and evidence["hostid_ok"]("/etc/hostid",value),
+       "require a nonzero four-byte file consistent with libc")
+policies = sorted(Path("/sys/devices/system/cpu/cpufreq").glob("policy*"))
+if hardware:
+    wd=Path("/sys/class/watchdog/watchdog0")
+    identity=read(wd/"identity")
+    timeout=read(wd/"timeout")
+    state=read(wd/"state")
+    owner=False
+    for link in Path("/proc/1/fd").glob("*"):
+        try:
+            if os.readlink(link) in ("/dev/watchdog","/dev/watchdog0"):
+                owner=True
+                break
+        except OSError:
+            continue
+    report("DW watchdog",identity=="Synopsys DesignWare Watchdog" and
+           (wd/"device").resolve().name=="2ace0000.watchdog" and state=="active" and
+           timeout.isdecimal() and 30<=int(timeout)<=89 and owner,
+           f"{identity} {state} timeout={timeout}s PID1={owner}")
+    ok, bindings = run("r76s-bindings")
+    report("Rockchip driver bindings", ok, "\n"+bindings)
+    print(run("r76s-header")[1])
+    pins=read("/proc/device-tree/r76s-header","uart6" if profile=="bsp" else "gpio")
+    if pins in ("uart6","spi3","i2c4"):
+        node={"uart6":"/dev/ttyS6","i2c4":"/dev/i2c-4","spi3":"/dev/spidev3.0"}[pins]
+        report("FPC "+pins,Path(node).is_char_device(),node)
+    online = read("/sys/devices/system/cpu/online")
+    report("online CPU count", evidence["online_cpus"](online),
+           f"online={online} process_affinity={sorted(os.sched_getaffinity(0))}")
+    report("cpufreq clusters", len(policies) == 2, str(clocks()))
+    for p in policies:
+        print(p.name, read(p/"related_cpus"), read(p/"scaling_governor"),
+              "current/max/available kHz", read(p/"scaling_cur_freq"), read(p/"scaling_max_freq"),
+              read(p/"scaling_available_frequencies"))
+    if profile in ("open","turbo"):
+        top = sorted(int(read(p/"cpuinfo_max_freq", "0")) for p in policies)
+        report("Cooluc OPP exposed", top == [2208000,2304000], f"{top} kHz, actual kHz {clocks()}")
+    t = temperatures()
+    report("thermal sensors", len(t)==6, str(t))
+    try:
+        _,ddr_cpu=runpy.run_path("/usr/local/sbin/r76s-ddr")["selected"]()
+        report("DDR PMU", True, f"rockchip_ddr CPU {ddr_cpu}, seven events")
+    except (ValueError, OSError):
+        report("DDR PMU", False, "check DFI, rockchip_ddr and its event group")
+    if (not args.quick or args.io) and (len(t)!=6 or min(t.values())<=-20 or max(t.values())>=85):
+        report("thermal guard",False,"missing sensor or hot at start, skipping workloads")
+        args.quick=True
+        args.io=False
+    if not args.quick:
+        check("GStreamer ONNX", "r76s-onnx-check",timeout=75)
+    for p in sorted(Path("/sys/class/devfreq").glob("*")):
+        print(p.name, read(p/"governor"), "current/max Hz", read(p/"cur_freq"), read(p/"max_freq"))
+    for p in sorted(Path("/sys/block").glob("mmcblk[0-9]")):
+        dev = p/"device"
+        print(p.name, read(dev/"type"), read(dev/"name"), "CQE", read(dev/"cmdq_en","n/a"),
+              read(p/"queue/scheduler"))
+        if read(dev/"type") == "MMC":
+            ok, out = run("mmc","extcsd","read",f"/dev/{p.name}")
+            report("eMMC EXT_CSD", ok, "\n".join(line for line in out.splitlines()
+                   if "CMDQ_" in line or "HS400" in line or "DEVICE_LIFE_TIME" in line))
+    print(run("lspci","-nnk")[1])
+    print(run("lsusb","-t")[1])
+    print("LEDs", [p.name for p in Path("/sys/class/leds").glob("*")])
+    print("RTC", [read(p/"name") for p in Path("/sys/class/rtc").glob("rtc*")])
+else:
+    report("RK3576 board hardware", None, "not running on NanoPi R76S")
+
+for dev, bridge in (("lan", "vmbr0"), ("wan","vmbr1")):
+    master = (Path("/sys/class/net")/dev/"master").resolve().name
+    report(dev + " bridge", master == bridge, master)
+    ok, info = run("ethtool", "-i", dev)
+    driver = info.splitlines()[0] if info else ""
+    report(dev + " NIC", ok and (not hardware or "r8125" in driver), driver)
+    print("\n".join(x.strip() for x in run("ethtool",dev)[1].splitlines() if
+          any(s in x for s in ("Speed:", "Duplex:", "Link detected:"))))
+    print(run("ethtool","-l",dev)[1][:320])
+    if hardware:
+        pci = Path("/sys/class/net")/dev/"device"
+        speed = read(pci/"current_link_speed")
+        width = read(pci/"current_link_width")
+        rate = re.match(r"[\d.]+",speed)
+        report(dev+" PCIe Gen2 x1", bool(rate and float(rate[0])>=5 and width=="1"),
+               f"{speed} x{width}")
+        features = run("ethtool","-k",dev)[1]
+        print("\n".join(x for x in features.splitlines() if x.startswith((
+              "tcp-segmentation-offload:", "generic-receive-offload:", "generic-segmentation-offload:",
+              "rx-checksumming:", "tx-checksumming:", "receive-hashing:"))))
+ok, addr = run("ip","-o","-4","addr","show","dev","vmbr0","scope","global")
+report("vmbr0 management IPv4", ok and bool(addr), addr)
+for dev in ("vmbr1","wan","lan"):
+    ok, addr = run("ip","-o","addr","show","dev",dev)
+    report(dev + " no host address", ok and not addr, addr)
+ok, rules = run("nft","list","table","inet","r76s_host")
+report("WAN host input guard", ok and all(x in rules for x in ["vmbr1","wan","drop"]))
+ok, rules = run("nft","list","table","bridge","r76s_host")
+report("WAN bridge input guard", ok and all(x in rules for x in ["vmbr1","ibrname","drop"]))
+print("TCP", read("/proc/sys/net/ipv4/tcp_congestion_control"), run("swapon","--show")[1])
+report("KVM device", Path("/dev/kvm").exists())
+if not args.quick:
+    check("KVM guest", "r76s-kvm-check", timeout=60)
+if hardware:
+    ok, wifi = run("iw","dev")
+    report("Wi-Fi interface", ok and "Interface" in wifi, wifi[:350])
+    report("Bluetooth controller", any(Path("/sys/class/bluetooth").glob("hci*")))
+    plugs = list(Path("/sys/class/drm").glob("card*-HDMI-*/status"))
+    report("HDMI connector", bool(plugs), ", ".join(read(p) for p in plugs))
+    sound = run("aplay","-l")[1]
+    report("HDMI audio", "hdmi" in sound.lower(), sound[:410])
+    cec=runpy.run_path("/usr/local/sbin/r76s-hdmi")["read_cec"]
+    adapters=[cec(d) for d in Path("/dev").glob("cec[0-9]*") if re.fullmatch(r"cec[0-9]+",d.name)]
+    driver,name=("dwhdmi-rockchip","dw_hdmi_qp") if profile=="bsp" else ("dwhdmiqp-rockchip","27da0000.hdmi")
+    registered=any(e.get("driver")==driver and e.get("name")==name and e.get("tx") and e.get("logical")
+                   and 0<e.get("slots",0)<=4 for e in adapters)
+    report("HDMI CEC controller", registered, "adapter capability only, use r76s-hdmi --require-cec with a sink")
+    print("Rockchip crypto", sorted(set(re.findall(r"driver\s*:\s*(\S*rk\S+)", read("/proc/crypto"))))[:14])
+    if profile == "bsp":
+        report("Mali Bifrost kernel device", Path("/dev/mali0").is_char_device())
+        if not args.quick and args.mali:
+            check("Mali GLES2", "r76s-mali","r76s-gpu-check")
+            check("Mali OpenCL", "r76s-mali","r76s-opencl-check",timeout=120)
+            ok, vk = run("r76s-mali","vulkaninfo","--summary")
+            devs = [line.strip() for line in vk.splitlines() if "deviceName" in line]
+            report("Vulkan Mali device", ok and any("Mali" in s for s in devs), ", ".join(devs) or vk[-250:])
+        elif not args.quick:
+            report("Optional Mali userspace", None, "see r76s-mali --license, then r76s-check --mali")
+    elif not args.quick:
+        check("Panfrost GLES2", "r76s-gpu-check")
+    if profile in ("turbo","bsp"):
+        if not args.quick:
+            check("RKNN core 0 and 1", "r76s-npu-check")
+    else:
+        # Both RK3576 cores belong to a single DRM accelerator.
+        cores = [p for p in Path("/sys/bus/platform/drivers/rocket").glob("*") if p.is_symlink() and (p/"of_node").exists()]
+        accels = [p for p in Path("/sys/class/accel").glob("accel[0-9]*") if (p/"device").resolve().name=="rknn"]
+        report("Rocket NPU cores", len(cores)==2, ", ".join(p.name for p in cores))
+        report("Rocket DRM accelerator", len(accels)==1, ", ".join(p.name for p in accels))
+        if not args.quick and len(accels)==1:
+            check("Rocket memory", "r76s-rocket-check", "/dev/accel/"+accels[0].name)
+    if profile in ("stock","open"):
+        print(run("v4l2-ctl","--list-devices")[1])
+        if not args.quick:
+            check("V4L2 pixel integrity", "r76s-vdec-check", "--rounds", "2", "--suspend", "--dmabuf", timeout=65)
+    if profile in ("turbo","bsp","open"):
+        media_nodes=[Path("/dev",name) for name in ("mpp_service","rga","dma_heap/system")]
+        for dev in media_nodes:
+            report(str(dev), dev.is_char_device())
+        if not args.quick and all(dev.is_char_device() for dev in media_nodes):
+            media()
+if edition == "pve":
+    units=("pve-cluster","pveproxy","pvedaemon","pvestatd","lxcfs","pvescheduler")
+    ok, states=run("systemctl","is-active",*units)
+    report("PVE services",ok and states.splitlines()==["active"]*len(units),
+           str(dict(zip(units,states.splitlines()))))
+    idle=("pve-ha-crm","pve-ha-lrm","watchdog-mux","ceph.target","rbdmap")
+    _, states=run("systemctl","is-active",*idle)
+    report("PVE standalone",states.splitlines()==["inactive"]*len(idle),str(dict(zip(idle,states.splitlines()))))
+    report("pmxcfs", os.path.ismount("/etc/pve"))
+    ok, code = run("curl", "--fail","-sS","--max-time","30", "--cacert","/etc/pve/pve-root-ca.pem",
+                   "-o","/dev/null","-w","%{response_code}", "https://127.0.0.1:8006/")
+    report("PVE HTTPS", ok and code == "200", code)
+    if not args.quick:
+        check("PVE version","pveversion",timeout=150)
+        check("PVE storage","pvesm","status",timeout=150)
+if not args.quick:
+    check("ZFS module","modprobe","zfs")
+    check("ZFS version","zfs","version")
+if args.io:
+    if shutil.disk_usage("/var/tmp").free < 1024**3:
+        report("fio", False, "less than 1 GiB free")
+    else:
+        with tempfile.TemporaryDirectory(prefix="r76s-fio-",dir="/var/tmp") as d:
+            ok, output = run("fio", "--name=r76s", "--filename="+d+"/work",
+                  "--ioengine=libaio","--iodepth=16","--direct=1","--size=256M","--bs=128k",
+                  "--rw=write","--verify=crc32c","--verify_fatal=1","--do_verify=1","--end_fsync=1",
+                  "--output-format=json",timeout=300)
+            report("fio temporary file", ok and evidence["fio_result"](output),
+                   "require 256 MiB direct write, fsync and full CRC32C readback")
+if args.stress:
+    stress(args.stress)
+print("Failures", failed, "Skipped", skipped, flush=True)
+sys.exit(1 if failed else 0)

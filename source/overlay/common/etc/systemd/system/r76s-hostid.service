@@ -1,0 +1,15 @@
+[Unit]
+Description=Generate a unique local ZFS host ID
+DefaultDependencies=no
+ConditionFileNotEmpty=!/etc/hostid
+After=systemd-remount-fs.service
+Before=zfs-import-cache.service zfs-import-scan.service zfs-import.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/r76s/hostid
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

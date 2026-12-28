@@ -1,0 +1,170 @@
+#!/usr/bin/python3
+"""Measure both R76S Ethernet ports during a separate traffic test. Passive, no network settings changed."""
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+import time
+
+PORTS = (("lan", "vmbr0"), ("wan", "vmbr1"))
+COLUMNS = {"rx_bytes":0, "rx_packets":1, "rx_errors":2, "rx_drops":3,
+           "tx_bytes":8, "tx_packets":9, "tx_errors":10, "tx_drops":11}
+
+def check(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+def read(p):
+    try:
+        return p.read_text().strip()
+    except OSError:
+        return ""
+
+def hottest(root):
+    samples = []
+    for zone in (root/"sys/class/thermal").glob("thermal_zone[0-9]*"):
+        val = read(zone/"temp")
+        if val.lstrip("-").isdigit() and -40000 <= int(val) <= 160000:
+            samples.append(int(val))
+    return max(samples, default=None)
+
+def parent_data(root,name):
+    path=root/"sys/module/r76s_msi/parameters"
+    irq=read(path/(name+"_irq"))
+    cpu=read(path/(name+"_cpu"))
+    if not irq.isdecimal() or not int(irq):
+        return None
+    check(cpu.isdecimal() and 0<=int(cpu)<8,"Invalid parent CPU")
+    hw=read(root/"sys/kernel/irq"/irq/"hwirq")
+    return {"irq":int(irq),"intid":int(hw) if hw.isdecimal() else None,"target_cpu":int(cpu)}
+
+def counters(root=Path("/")):
+    before = time.monotonic_ns()
+    sysfs = root/"sys/class/net"
+    dev = {}
+    for line in read(root/"proc/net/dev").splitlines():
+        iface, _, numbers = line.partition(":")
+        if iface.strip() in ("lan","wan"):
+            values = [int(i) for i in numbers.split()]
+            check(len(values)==16 and min(values)>=0, "Unexpected NIC statistics")
+            dev[iface.strip()] = {key:values[idx] for key,idx in COLUMNS.items()}
+    check(set(dev)=={"lan","wan"}, "Need both physical network interfaces")
+    interrupts = read(root/"proc/interrupts").splitlines()
+    check(interrupts and interrupts[0].split()==["CPU"+str(i) for i in range(8)],
+          "Expected eight online CPUs and readable interrupt counters")
+    irq = {}
+    for line in interrupts[1:]:
+        index,_,values = line.partition(":")
+        if index.strip().isdigit():
+            irq[int(index)] = [int(i) for i in values.split()[:8]]
+    ports = {}
+    for name,bridge in PORTS:
+        p = sysfs/name
+        check((p/"master").resolve()==(sysfs/bridge).resolve() and (sysfs/bridge).is_dir(),
+              name+" bridge changed")
+        check(read(p/"carrier")=="1", name+" link down")
+        speed = read(p/"speed")
+        check(speed in ("-1","10","100","1000","2500"), name+" link speed unavailable")
+        device = (p/"device").resolve()
+        # On virtio-pci the PCI function owns MSI-X, not the virtio bus child.
+        if re.fullmatch(r"virtio[0-9]+",device.name):
+            device = device.parent
+        vectors = sorted(int(i.name) for i in (device/"msi_irqs").glob("[0-9]*") if i.name.isdigit())
+        counts = [irq[i] for i in vectors if i in irq]
+        check(all(len(x)==8 for x in counts), "CPU layout changed")
+        ports[name] = {
+            "msi_parent":parent_data(root,name),
+            "rps_cpu_masks":[read(q/"rps_cpus") or None for q in sorted((p/"queues").glob("rx-[0-9]*"))],
+            "link_Mbps":int(speed) if speed!="-1" else None, "changes":int(read(p/"carrier_changes")),
+            "ifindex":int(read(p/"ifindex")), "msi":vectors, "visible":len(counts),
+            "rx_queues":len(list((p/"queues").glob("rx-[0-9]*"))),
+            "tx_queues":len(list((p/"queues").glob("tx-[0-9]*"))),
+            "irq":[sum(core) for core in zip(*counts)], "stats":dev[name]}
+    soft = {}
+    for line in read(root/"proc/softirqs").splitlines():
+        kind,_,numbers = line.partition(":")
+        if kind.strip() in ("NET_RX","NET_TX"):
+            soft[kind.strip()] = [int(i) for i in numbers.split()]
+    check(len(soft)==2 and all(len(x)==8 for x in soft.values()), "SoftIRQ CPU layout changed")
+    return {"ns":(before+time.monotonic_ns())//2,"ports":ports,"soft":soft}
+
+def delta(before,after):
+    check(after>=before, "Counter reset during measurement")
+    return after-before
+
+def vector(a,b):
+    return [delta(i,j) for i,j in zip(a,b,strict=True)]
+
+def result(a,b,temps):
+    seconds = (b["ns"]-a["ns"])/1e9
+    check(seconds>=1, "Measurement window too short")
+    warnings = []
+    report = {"schema":2, "seconds":round(seconds,3), "ports":{}, "warnings":warnings,
+              "softirq_per_cpu":{key:vector(a["soft"][key],b["soft"][key]) for key in a["soft"]}}
+    report["peak_mC"] = max((t for t in temps if t is not None),default=None)
+    if not temps or None in temps:
+        warnings.append("thermal sensor missing")
+    if (report["peak_mC"] or 0)>=85000:
+        warnings.append("temperature reached 85 C")
+    for name,_ in PORTS:
+        first,last = a["ports"][name],b["ports"][name]
+        check(all(first[k]==last[k] for k in first if k not in ("irq","stats")),
+              name+" carrier, speed, queues or interrupt layout changed")
+        record = {k:first[k] for k in ("link_Mbps","rx_queues","tx_queues","rps_cpu_masks","msi_parent")}
+        record.update({k:delta(first["stats"][k],last["stats"][k]) for k in COLUMNS})
+        record["msi_vectors"] = len(first["msi"])
+        record["msi_visible"] = first["visible"]
+        record["msi_per_cpu"] = vector(first["irq"],last["irq"]) or None
+        active=[n for n,count in enumerate(record["msi_per_cpu"] or []) if count]
+        record["msi_active_cpus"]=active
+        parent=record["msi_parent"]
+        if parent:
+            if parent["intid"] not in (None,315 if name=="lan" else 301):
+                warnings.append(name+" unexpected MSI parent interrupt")
+            if active and active!=[parent["target_cpu"]]:
+                warnings.append(name+" observed MSI CPU differs from target")
+        if not record["msi_vectors"] or record["msi_visible"]!=record["msi_vectors"]:
+            warnings.append(name+" MSI statistics incomplete")
+        if not record["link_Mbps"]:
+            warnings.append(name+" link speed unknown")
+        elif record["link_Mbps"]!=2500:
+            warnings.append(name+" link below 2.5 Gb/s")
+        for direction in ("rx","tx"):
+            record[direction+"_Mbps"] = round(record[direction+"_bytes"]*8/seconds/1e6,3)
+            if record[direction+"_drops"] or record[direction+"_errors"]:
+                warnings.append(name+" "+direction+" drops or errors")
+        report["ports"][name] = record
+    return report
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seconds",type=int,default=30,help="5-600 seconds, default 30")
+    args = parser.parse_args()
+    check(5<=args.seconds<=600,"Duration must be 5-600 seconds")
+    root = Path("/")
+    ids = set(read(root/"proc/device-tree/compatible").split("\0"))
+    check("rockchip,rk3576" in ids and ids & {"friendlyarm,nanopi-r76s","friendlyelec,nanopi-r76s"},
+          "R76S board required")
+    profile = re.search(r"\br76s\.profile=(turbo|stock|open|bsp)\b",read(root/"proc/cmdline"))
+    check(profile and read(root/"etc/r76s/edition") in ("pve","debian"),"R76S build required")
+    a = counters(root)
+    temps = [hottest(root)]
+    for i in range(1,args.seconds+1):
+        time.sleep(max(0,(a["ns"]-time.monotonic_ns())/1e9+i))
+        temps.append(hottest(root))
+    report = result(a,counters(root),temps)
+    report["profile"] = profile[1]
+    if report["profile"]!="stock":
+        for name,stats in report["ports"].items():
+            if not stats["msi_parent"]:
+                report["warnings"].append(name+" MSI parent not configured")
+    report["edition"] = read(root/"etc/r76s/edition")
+    print(json.dumps(report,sort_keys=True,indent=2))
+    return 2 if report["warnings"] else 0
+
+if __name__=="__main__":
+    try:
+        sys.exit(main())
+    except (ValueError, OSError, RuntimeError) as err:
+        sys.exit("Stopped: "+str(err))

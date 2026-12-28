@@ -1,0 +1,14 @@
+[Unit]
+Description=Expand only the R76S root partition to the end of its boot device
+ConditionPathExists=!/var/lib/r76s/expanded
+After=local-fs.target systemd-udev-trigger.service
+Before=pve-guests.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/r76s/grow
+TimeoutStartSec=5min
+RemainAfterExit=true
+
+[Install]
+WantedBy=multi-user.target

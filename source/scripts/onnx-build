@@ -1,0 +1,48 @@
+#!/bin/bash
+# Rebuild Debian's ONNX Runtime against the Armv8-A baseline. Keep the
+# dependency-heavy toolchain out of the final images and package masters.
+set -euo pipefail
+cd /repo
+base=/build/rootfs/base
+dir=/build/r13-onnx
+install -d "$dir"
+exec 8>"$dir/.lock"
+flock -n 8 || { echo 'An ORT build is already running' >&2; exit 1; }
+[[ $(dpkg --print-architecture) == arm64 ]]
+[[ -f $base/.ready && -f $base/usr/sbin/policy-rc.d ]]
+diff -u build/onnx/sources.lock <(awk '$2 ~ /^onnxruntime_/ {print}' config/sources.lock)
+(cd work/downloads; awk '{print $1"  "$2}' /repo/build/onnx/sources.lock | sha256sum -c --strict)
+if [[ -f $dir/stage/SHA256SUMS ]] &&
+   cmp -s "$dir/stage/INPUTS.sha256" <(sha256sum build/onnx/* scripts/onnx-build) &&
+   (cd "$dir/stage"; sha256sum -c --strict SHA256SUMS); then
+    echo 'ONNX Runtime build inputs and staged payload verified'
+    exit 0
+fi
+work=$(mktemp -d "$dir/.build.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+root=$work/root
+cp -a --reflink=auto "$base" "$root"
+cp -L /etc/resolv.conf "$root/etc/resolv.conf"
+p=$root/var/tmp/r76s-ort
+t=$root/var/tmp/r76s-onnx-test
+mkdir "$p" "$t"
+cp build/onnx/{build-package,changelog,armv8-dispatch.patch,system-schemas.patch,sources.lock} "$p/"
+cp build/onnx/{model.py,check.c,build-test} "$t/"
+while read -r _ name _; do cp "work/downloads/$name" "$p/"; done <build/onnx/sources.lock
+/repo/build/onnx/inside "$root" /bin/bash -se <<'IN'
+set -euo pipefail
+cd /var/tmp/r76s-ort
+apt-get update -o APT::Update::Error-Mode=any
+apt-get -y --no-install-recommends --no-remove build-dep ./onnxruntime_1.21.0+dfsg-1.dsc
+apt-get -y --no-install-recommends --no-remove install \
+  libgstreamer-plugins-bad1.0-dev libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-plugins-bad gstreamer1.0-plugins-base gstreamer1.0-tools
+/var/tmp/r76s-onnx-test/build-test
+/var/tmp/r76s-ort/build-package
+IN
+/repo/build/onnx/collect "$root" "$work/stage"
+if [[ -e $dir/stage ]]; then
+    mv "$dir/stage" "$dir/stage-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+fi
+mv "$work/stage" "$dir/stage"
+echo 'PASS ONNX Runtime arm64 package, ABI and test assets'

@@ -1,0 +1,13 @@
+[Unit]
+Description=Temporary exclusive R76S WAN interface for running container %i
+After=networking.service pve-container@%i.service
+Requisite=pve-container@%i.service
+PartOf=pve-container@%i.service
+
+[Service]
+Type=notify
+UMask=0077
+ExecStart=/usr/local/sbin/r76s-ct-wan --attach %i
+ExecStopPost=/usr/local/sbin/r76s-ct-wan --recover %i
+TimeoutStartSec=60
+TimeoutStopSec=60

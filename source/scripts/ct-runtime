@@ -1,0 +1,37 @@
+#!/bin/bash
+# A local, opt-in Debian 13 package for trusted ARM64 CTs. The system Mesa
+# stack is preserved. No privileged container or AppArmor changes are needed.
+set -euo pipefail
+dst=/build/stage/ct-runtime
+src=/build/stage/media/usr/local
+out=/build/stage/ct-bundle
+rm -rf "$dst"
+mkdir -p "$dst"/{DEBIAN,usr/local/{bin,lib,include},usr/share/doc/r76s-media} "$out"
+cp -a "$src/lib/"*.so* "$dst/usr/local/lib/"
+cp -a "$src/include/." "$dst/usr/local/include/"
+cp -a "$src/bin/"{r76s-*-check,mpi_*test} "$dst/usr/local/bin/"
+cp -a /build/stage/media/usr/share/doc/r76s-media/. "$dst/usr/share/doc/r76s-media/"
+cat >"$dst/usr/share/doc/r76s-media/copyright" <<'EOF'
+RKNN SDK components are provided under the included RKNN-LICENSE.
+For Rockchip MPP see mpp/. For librga see librga.LICENSE.
+The check programs are provided with source in this folder, under MIT.
+EOF
+cat >"$dst/DEBIAN/control" <<EOF
+Package: r76s-media
+Architecture: arm64
+Version: 1.0+20261226
+Section: utils
+Priority: optional
+Maintainer: R76S Local Build <root@localhost>
+Depends: libc6 (>= 2.38), libgcc-s1, libstdc++6, libdrm2, libgbm1, libegl1, libgles2, ocl-icd-libopencl1
+Description: RK3576 client libraries and hardware diagnostics
+ MPP, RGA, RKNN runtime, public headers and command line checks for
+ arm64 systems with access to the corresponding kernel devices.
+EOF
+printf '#!/bin/sh\nset -e\nldconfig\n' >"$dst/DEBIAN/postinst"
+cp "$dst/DEBIAN/postinst" "$dst/DEBIAN/postrm"
+chmod 755 "$dst"/DEBIAN/post*
+(cd "$dst"; find usr -type f -print0 | xargs -0 md5sum >DEBIAN/md5sums)
+dpkg-deb --root-owner-group -Zxz -z4 -b "$dst" "$out/r76s-media_arm64.deb"
+cp /repo/work/downloads/ffmpeg-rk.deb "$out/jellyfin-ffmpeg8_arm64.deb"
+(cd "$out"; sha256sum -- *.deb >SHA256SUMS)

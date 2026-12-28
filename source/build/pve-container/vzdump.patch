@@ -1,0 +1,18 @@
+--- a/usr/share/perl5/PVE/VZDump/LXC.pm
++++ b/usr/share/perl5/PVE/VZDump/LXC.pm
+@@ -279,7 +279,14 @@
+ sub copy_data_phase1 {
+     my ($self, $task) = @_;
+ 
+-    if (my $mntinfo = PVE::VZDump::get_mount_info($task->{snapdir})) {
++    # The first rsync creates contents. Only that absent leaf inherits tmpdir's
++    # mount. Existing entries (including mounts) must be probed directly.
++    my $probe = $task->{snapdir};
++    if (defined($task->{tmpdir}) && $probe eq "$task->{tmpdir}/contents"
++        && !lstat($probe) && $!{ENOENT}) {
++        $probe = $task->{tmpdir};
++    }
++    if (my $mntinfo = PVE::VZDump::get_mount_info($probe)) {
+         if ($mntinfo->{fstype} =~ /^nfs4?/) {
+             $self->loginfo("temporary directory is on NFS, disabling xattr and acl"
+                 . " support, consider configuring a local tmpdir via"

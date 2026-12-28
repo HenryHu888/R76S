@@ -1,0 +1,25 @@
+# NanoPi R76S. Ports are identified by PCIe controller, not enumeration order.
+# STP is disabled. Forwarding is immediate. Both ifupdown2 parsers accept FD 2.
+auto lo
+iface lo inet loopback
+
+iface lan inet manual
+
+iface wan inet manual
+
+auto vmbr0
+iface vmbr0 inet dhcp
+        bridge-ports lan
+        bridge-stp off
+        bridge-fd 2
+# LAN management and guests
+
+auto vmbr1
+iface vmbr1 inet manual
+        bridge-ports wan
+        bridge-stp off
+        bridge-fd 2
+        post-up /usr/local/libexec/r76s/wan-guard
+# WAN guests only
+
+source /etc/network/interfaces.d/*

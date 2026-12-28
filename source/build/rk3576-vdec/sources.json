@@ -1,0 +1,34 @@
+{
+  "drivers/media/platform/rockchip/rkvdec/rkvdec-hevc-common.c": [
+    "3927359c287e70e2440e7413c66d3d26afb4c84b9425f286f9dabdedcdf0eb42",
+    "6c9603cc9796b416cf25a8c2b59febb3a0a993b9257565e3f45b5eaf5452268c"
+  ],
+  "drivers/media/platform/rockchip/rkvdec/rkvdec-hevc-common.h": [
+    "ab57504583bc58e4b07247bdf07706d873de29bfdfcb372b056c8c1b2ab99b60",
+    "d6eeec300637d08eed84f5aeea5d45a00e0758e06d8f6d76405326c9a6872013"
+  ],
+  "drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu381-hevc.c": [
+    "f7480d69c08939c99018ef9b4d3fa8d5d5304866bd5f93b8527181a29c67cfe9",
+    "e132fb054c924d5e4e7eaba3b913d6350eb05a6ab62f426235cd8222bfffebb5"
+  ],
+  "drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-h264.c": [
+    "458588c9df584ed293d1c93d79d251468b4635d9c9ee4e9686592c2604c18c69",
+    "e7f696b8541dac25b480c4b42ba4bf14c2952f0ab4fc1e5ffc405e94945b8ef2"
+  ],
+  "drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-hevc.c": [
+    "0869de09b6a3c61485c12265f27fffcda6a5aafd4d9cce0ab2ec45437a47ce1b",
+    "6ced5c7c732d11a4707d7aefe3a02e4528160b72b0d68b7e4dc2565cca617003"
+  ],
+  "drivers/media/platform/rockchip/rkvdec/rkvdec-vdpu383-regs.h": [
+    "4bfec8d37d0737150576816a390b41631c7971ba9f71d3b843c4203886cfa919",
+    "370561cbafa7e76381d533ea1c2a83023909c78a5d8be6d315585d13e279fbb1"
+  ],
+  "drivers/media/platform/rockchip/rkvdec/rkvdec.c": [
+    "7e8098b182a4e8fb0d431f58d1d717c7353cf728cbe0230daf8c87285a65b86f",
+    "1bfa880cccf1635fd0386c4558159c78f475744125fc372135d8c55fa471bbec"
+  ],
+  "drivers/media/platform/rockchip/rkvdec/rkvdec.h": [
+    "c016e1de11f636b8caf0ae447ce75d21349735ccc3266701060ca9cf8f68bf12",
+    "3d58c3ba05a19e08cedf41d6584e9360ab6921520723384c51eade51482421a8"
+  ]
+}
